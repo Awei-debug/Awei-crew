@@ -17,13 +17,27 @@ SPEC.loader.exec_module(preferences)
 
 
 def run_cli(home: Path | None, *args: str, env_home: Path | None = None, stdin: str | None = None) -> tuple[int, dict]:
-    env = {k: v for k, v in os.environ.items() if k != preferences.HOME_ENV}
+    # 固定子进程和管道的 UTF-8 收发，与 Claude Code 工具进程一致，不依赖外层环境变量
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in {preferences.HOME_ENV, "PYTHONUTF8", "PYTHONIOENCODING"}
+    }
+    env["PYTHONIOENCODING"] = "utf-8:surrogateescape"
     cmd = [sys.executable, str(SCRIPT_PATH)]
     if home is not None:
         cmd += ["--home", str(home)]
     if env_home is not None:
         env[preferences.HOME_ENV] = str(env_home)
-    proc = subprocess.run([*cmd, *args], capture_output=True, text=True, env=env, input=stdin, check=False)
+    proc = subprocess.run(
+        [*cmd, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        input=stdin,
+        check=False,
+    )
     return proc.returncode, json.loads(proc.stdout)
 
 
