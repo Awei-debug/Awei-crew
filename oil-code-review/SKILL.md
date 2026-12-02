@@ -58,7 +58,7 @@ REVIEW_HELPER --workspace "<项目路径>" --base main --allow "src/export/**" -
 
 ### 3. 按五维标准核查真实改动上下文
 
-阅读 [五维代码审查标准与提示词](references/review-playbook.md)，按改动块读取代码上下文。涉及高风险代码时用独立的干净上下文审查：已安装 `oil-delegate` 时用 `--role review` 委托，它会按用户保存的偏好选 Agent 并自动只读；返回 `USE_HOST` 时改用当前 Agent 的全新只读子 Agent，返回 `NEEDS_ROLE_CHOICE` 时问用户一次并按 `oil-delegate` 的说明保存；未安装时直接开启当前 Agent 的全新只读子 Agent。审完确认 `git status` 没有变化。独立审查返回的每条 `Must Fix`，主 Agent 都要回读对应代码确认成立，再交给用户或执行器。
+阅读 [五维代码审查标准与提示词](references/review-playbook.md)，按改动块读取代码上下文。涉及高风险代码时用独立的干净上下文审查：已安装 `oil-delegate` 时用 `--role review` 委托，它会按用户保存的偏好选 Agent 并自动只读；返回 `USE_HOST` 时改用当前 Agent 的全新只读子 Agent，返回 `NEEDS_ROLE_CHOICE` 时问用户一次并按 `oil-delegate` 的说明保存；未安装时直接开启当前 Agent 的全新只读子 Agent。每张任务卡的首审开新的审查会话，返修后的复审续接这个会话（见“输出与后续衔接”）。审完确认 `git status` 没有变化。独立审查返回的每条 `Must Fix`，主 Agent 都要回读对应代码确认成立，再交给用户或执行器。
 
 审查缺陷修复时，额外确认修复位置就是坏数据产生的地方，而不是在报错的地方挡住症状。
 
@@ -86,8 +86,8 @@ REVIEW_HELPER --workspace "<项目路径>" --base main --allow "src/export/**" -
 
 | 下游意图 | 衔接动作 |
 | --- | --- |
-| 将确凿的 `Must Fix` 交回执行器修复 | 用 `oil-delegate` 续接原会话，附精确 `file:line` 问题清单，按契约快规则修完跑关联快测；修完只复审这几条问题及其改动，不重审全部 |
-| 同一条 `Must Fix` 修了两轮仍不过 | 停止来回返工，进入 `oil-bug-fix` 的止损步骤 |
+| 将确凿的 `Must Fix` 交回执行器修复 | 用 `oil-delegate` 续接原执行会话，附精确 `file:line` 问题清单，按契约快规则修完跑关联快测；修完续接原审查会话复审，只看两件事：上一轮的问题修好没有，这次修复的改动有没有带进新问题；不重审全部 |
+| 同一条 `Must Fix` 修了两轮仍不过 | 停止来回返工，交给用户决定，不换新的审查会话重审；用户要深挖时再走 `oil-bug-fix` 的止损步骤 |
 | 审查通过，准备合并 | 回到 `oil-plan` 的收尾合并步骤跑合并门禁 |
 | 将重复踩坑的硬规则固化为自动检查 | 进入 `oil-govern` 编写项目内静态校验测试或检查脚本 |
 
