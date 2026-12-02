@@ -157,5 +157,6 @@
   2. 执行器为 `codex` 或 `antigravity`（`agy`）；
   3. 环境变量 `OIL_DELEGATE_HC` 不是 `off`（未设置或为空值 `""` 时均等同默认 `auto`；传入其他非空值会报错退出）。
 - **如何关闭**：设置 `OIL_DELEGATE_HC=off` 即可关闭自动开显示终端，回到原来的静默收集输出模式。
+- **显示终端名**：默认按 `<agy|codex>-HHMMSS` 命名；若设置环境变量 `OIL_DELEGATE_HC_NAME`，去掉首尾空白并转小写后符合 1–27 位 `[a-z0-9_-]` 则作为显示终端名（重名重试追加 `-<run_id 末 4 位>`），否则按默认命名。
 - **独立性与容错**：在 Herdr 中手动关掉该显示终端不会停止正在运行的子 Agent 任务；若 `hc` 未找到、启动失败或超时，`delegate.py` 仅在运行目录写入一行 `hc-display.log`，委托任务照常执行。
 - **父进程监控**：Windows 上 `hc_display.py` 通过启动时打开的进程句柄等待 `delegate.py` 退出（拿不到句柄时退回进程号轮询并设 `--timeout + 60s` 上限）；POSIX 在缺少 `pidfd_open` 的平台（如 macOS）采用进程号轮询（POSIX 实机验证不在 v1 范围）。

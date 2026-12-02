@@ -349,7 +349,7 @@ if record:
     filtered_env = sorted(
         (k, v)
         for k, v in os.environ.items()
-        if k not in ("FAKE_RECORD", "HC_TERMINAL_ID", "OIL_DELEGATE_HC", "OIL_DELEGATE_HC_BIN")
+        if k not in ("FAKE_RECORD", "HC_TERMINAL_ID", "OIL_DELEGATE_HC", "OIL_DELEGATE_HC_BIN", "OIL_DELEGATE_HC_NAME")
     )
     env_digest = hashlib.sha256(
         json.dumps(filtered_env, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -570,7 +570,7 @@ class DelegateTestCase(unittest.TestCase):
         env["KIMI_CODE_HOME"] = str(self.root / "kimi-home")
         env["CLAUDE_CONFIG_DIR"] = str(self.root / "claude-home")
         env["PATH"] = str(self.path_dir)
-        for key in ("HC_TERMINAL_ID", "OIL_DELEGATE_HC", "OIL_DELEGATE_HC_BIN"):
+        for key in ("HC_TERMINAL_ID", "OIL_DELEGATE_HC", "OIL_DELEGATE_HC_BIN", "OIL_DELEGATE_HC_NAME"):
             env.pop(key, None)
         for key in list(env):
             if key.startswith("FAKE_"):
@@ -3318,6 +3318,202 @@ class DelegateTestCase(unittest.TestCase):
         self.assertEqual(rc_term, 124)
         self.assertTrue(kw_term.get("start_new_session"))
         self.assertEqual(calls_term, [(42424, int(signal.SIGTERM))])
+
+    def test_hc_display_name_override_validation_and_retry(self) -> None:
+        self.onboard_all()
+        hc_path, hc_log = self.make_fake_hc()
+        ignore_result_keys = {
+            "started_at",
+            "finished_at",
+            "elapsed_seconds",
+            "output_path",
+            "result_path",
+            "events_path",
+            "raw_stdout_path",
+            "stderr_path",
+        }
+
+        # Baseline without OIL_DELEGATE_HC_NAME to verify CLI, result.json, --json, and record files stay identical.
+        baseline_rec = self.root / "hc_name_baseline_rec.json"
+        baseline_proc = self.run_cli(
+            "run",
+            "--runner",
+            "codex",
+            "--workspace",
+            str(self.workspace),
+            "--mode",
+            "read",
+            "--prompt",
+            "inspect the fixture",
+            "--timeout",
+            "20",
+            "--json",
+            extra_env={
+                "HC_TERMINAL_ID": "term-name",
+                "OIL_DELEGATE_HC_BIN": str(hc_path),
+                "FAKE_RECORD": str(baseline_rec),
+            },
+        )
+        self.assertEqual(baseline_proc.returncode, 0, msg=baseline_proc.stderr)
+        baseline_json = json.loads(baseline_proc.stdout)
+        baseline_dir = Path(baseline_json["result_path"]).parent
+        baseline_rec_obj = json.loads(baseline_rec.read_text(encoding="utf-8"))
+
+        # 1) Valid names (including uppercase and surrounding whitespace) pass normalized --name to fake hc.
+        for runner, expected_prefix, raw_name, expected_name in (
+            ("codex", "codex", "t03-r1-dev-codex", "t03-r1-dev-codex"),
+            ("agy", "agy", "  T03-R1-Dev_Agy \t\n", "t03-r1-dev_agy"),
+            ("codex", "codex", "a", "a"),
+            ("agy", "agy", "  " + ("A" * 27) + " ", "a" * 27),
+        ):
+            with self.subTest(valid_name=raw_name, runner=runner):
+                if hc_log.exists():
+                    hc_log.unlink()
+                rec_path = self.root / f"hc_name_valid_{expected_prefix}_{len(expected_name)}.json"
+                proc = self.run_cli(
+                    "run",
+                    "--runner",
+                    runner,
+                    "--workspace",
+                    str(self.workspace),
+                    "--mode",
+                    "read",
+                    "--prompt",
+                    "inspect the fixture",
+                    "--timeout",
+                    "20",
+                    "--json",
+                    extra_env={
+                        "HC_TERMINAL_ID": "term-name",
+                        "OIL_DELEGATE_HC_BIN": str(hc_path),
+                        "OIL_DELEGATE_HC_NAME": raw_name,
+                        "FAKE_RECORD": str(rec_path),
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                payload = json.loads(proc.stdout)
+                run_dir = Path(payload["result_path"]).parent
+                self.assertFalse((run_dir / "hc-display.log").exists())
+                calls = [json.loads(line) for line in hc_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(calls), 1)
+                argv = calls[0]["argv"]
+                self.assertEqual(argv[:4], ["run", "--bg", "--no-notify", "--name"])
+                self.assertEqual(argv[4], expected_name)
+                if runner == "codex":
+                    self.assertEqual(
+                        {k: v for k, v in payload.items() if k not in ignore_result_keys},
+                        {k: v for k, v in baseline_json.items() if k not in ignore_result_keys},
+                    )
+                    self.assertEqual(
+                        {k: v for k, v in json.loads(Path(payload["result_path"]).read_text(encoding="utf-8")).items() if k not in ignore_result_keys},
+                        {k: v for k, v in json.loads((baseline_dir / "result.json").read_text(encoding="utf-8")).items() if k not in ignore_result_keys},
+                    )
+                    for fname in ("prompt.txt", "stderr.log", "events.jsonl", "output.md"):
+                        self.assertEqual(
+                            (run_dir / fname).read_bytes(),
+                            (baseline_dir / fname).read_bytes(),
+                            msg=f"mismatch in {fname}",
+                        )
+                    rec_obj = json.loads(rec_path.read_text(encoding="utf-8"))
+                    self.assertEqual(rec_obj["argv"], baseline_rec_obj["argv"])
+                    self.assertEqual(rec_obj["env_digest"], baseline_rec_obj["env_digest"])
+
+        # 2) Invalid names (bad chars, >27 chars after normalization, whitespace-only/empty) fall back to v1 naming.
+        for runner, expected_prefix, bad_name in (
+            ("codex", "codex", "   \t\n "),
+            ("agy", "agy", ""),
+            ("codex", "codex", "  " + ("A" * 28) + " "),
+            ("agy", "agy", "t03.r1"),
+            ("codex", "codex", "t03 r1"),
+            ("agy", "agy", "任务-03"),
+        ):
+            with self.subTest(invalid_name=bad_name, runner=runner):
+                if hc_log.exists():
+                    hc_log.unlink()
+                proc = self.run_task(
+                    runner,
+                    extra_env={
+                        "HC_TERMINAL_ID": "term-name",
+                        "OIL_DELEGATE_HC_BIN": str(hc_path),
+                        "OIL_DELEGATE_HC_NAME": bad_name,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                res = self.result_of(proc)
+                run_dir = Path(res["result_path"]).parent
+                self.assertFalse((run_dir / "hc-display.log").exists())
+                calls = [json.loads(line) for line in hc_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(calls), 1)
+                self.assertRegex(calls[0]["argv"][4], rf"^{expected_prefix}-\d{{6}}$")
+
+        for extra_bad in ("t03/r1", "t03:r1", "t03\nr1", "a+b", "a" * 28):
+            with mock.patch.dict(os.environ, {"OIL_DELEGATE_HC_NAME": extra_bad}, clear=False):
+                self.assertRegex(DELEGATE.resolve_hc_display_name("codex"), r"^codex-\d{6}$")
+
+        # 3) First hc failure retries once with <name>-<run_id[-4:]> (including 27-char -> 32-char boundary).
+        for idx, (raw_name, expected_base) in enumerate(
+            (
+                ("  T03-R1-Review_Codex  ", "t03-r1-review_codex"),
+                ("x" * 27, "x" * 27),
+            )
+        ):
+            with self.subTest(retry_name=expected_base):
+                retry_hc, retry_log = self.make_fake_hc(
+                    fail_first=True,
+                    directory=self.root / f"hc-retry-{idx}",
+                )
+                proc = self.run_task(
+                    "codex",
+                    extra_env={
+                        "HC_TERMINAL_ID": "term-retry",
+                        "OIL_DELEGATE_HC_BIN": str(retry_hc),
+                        "OIL_DELEGATE_HC_NAME": raw_name,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                res = self.result_of(proc)
+                run_dir = Path(res["result_path"]).parent
+                self.assertFalse((run_dir / "hc-display.log").exists())
+                calls = [json.loads(line) for line in retry_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0]["argv"][4], expected_base)
+                self.assertEqual(calls[1]["argv"][4], f"{expected_base}-{run_dir.name[-4:]}")
+                self.assertLessEqual(len(calls[1]["argv"][4]), 32)
+
+        # Twice failed with OIL_DELEGATE_HC_NAME still degrades silently to hc-display.log.
+        fail_hc, fail_log = self.make_fake_hc(
+            always_fail=True,
+            directory=self.root / "hc-always-fail",
+        )
+        fail_proc = self.run_task(
+            "agy",
+            extra_env={
+                "HC_TERMINAL_ID": "term-fail",
+                "OIL_DELEGATE_HC_BIN": str(fail_hc),
+                "OIL_DELEGATE_HC_NAME": "t03-r1-fail",
+            },
+        )
+        self.assertEqual(fail_proc.returncode, 0, msg=fail_proc.stderr)
+        fail_dir = Path(self.result_of(fail_proc)["result_path"]).parent
+        self.assertTrue((fail_dir / "hc-display.log").is_file())
+        fail_calls = [json.loads(line) for line in fail_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(fail_calls), 2)
+        self.assertEqual(fail_calls[0]["argv"][4], "t03-r1-fail")
+        self.assertEqual(fail_calls[1]["argv"][4], f"t03-r1-fail-{fail_dir.name[-4:]}")
+
+        # 4) Inherited OIL_DELEGATE_HC_NAME in parent test environment does not leak into base_env().
+        with mock.patch.dict(os.environ, {"OIL_DELEGATE_HC_NAME": "inherited-from-parent"}, clear=False):
+            self.assertNotIn("OIL_DELEGATE_HC_NAME", self.base_env())
+            if hc_log.exists():
+                hc_log.unlink()
+            inherited_proc = self.run_task(
+                "codex",
+                extra_env={"HC_TERMINAL_ID": "term-inherit", "OIL_DELEGATE_HC_BIN": str(hc_path)},
+            )
+            self.assertEqual(inherited_proc.returncode, 0, msg=inherited_proc.stderr)
+            calls = [json.loads(line) for line in hc_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1)
+            self.assertRegex(calls[0]["argv"][4], r"^codex-\d{6}$")
 
 
 if __name__ == "__main__":

@@ -167,6 +167,7 @@ DEFAULT_RUN_TIMEOUT = 3600
 HC_DISPLAY_SCRIPT = Path(__file__).resolve().with_name("hc_display.py")
 HC_DISPLAY_RUNNERS = {"codex", "antigravity"}
 HC_LAUNCH_TIMEOUT_SECONDS = 10
+HC_DISPLAY_NAME_RE = re.compile(r"[a-z0-9_-]{1,27}")
 PIPE_DRAIN_GRACE_SECONDS = 5.0
 LIVE_WRITER_STOP_TIMEOUT_SECONDS = 2.0
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
@@ -1758,6 +1759,17 @@ def _run_hc_once(cmd: list[str], workspace: Path) -> tuple[bool, bool, str]:
     return False, True, reason
 
 
+def resolve_hc_display_name(runner: str) -> str:
+    """Return validated OIL_DELEGATE_HC_NAME (1-27 chars of [a-z0-9_-]) or v1 fallback."""
+    raw = os.environ.get("OIL_DELEGATE_HC_NAME")
+    if raw is not None:
+        candidate = raw.strip().lower()
+        if HC_DISPLAY_NAME_RE.fullmatch(candidate):
+            return candidate
+    app_prefix = "agy" if runner == "antigravity" else "codex"
+    return f"{app_prefix}-{dt.datetime.now().strftime('%H%M%S')}"
+
+
 def launch_hc_display(
     *,
     runner: str,
@@ -1777,8 +1789,7 @@ def launch_hc_display(
             write_hc_display_log(run_dir, missing_reason or "hc not found")
             return False
 
-        app_prefix = "agy" if runner == "antigravity" else "codex"
-        base_name = f"{app_prefix}-{dt.datetime.now().strftime('%H%M%S')}"
+        base_name = resolve_hc_display_name(runner)
         pid = os.getpid()
 
         first_cmd = build_hc_display_command(
