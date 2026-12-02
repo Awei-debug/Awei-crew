@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -162,6 +164,13 @@ NO_MODEL_LIST_HINTS = {
 }
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 DEFAULT_RUN_TIMEOUT = 3600
+HC_DISPLAY_SCRIPT = Path(__file__).resolve().with_name("hc_display.py")
+HC_DISPLAY_RUNNERS = {"codex", "antigravity"}
+HC_LAUNCH_TIMEOUT_SECONDS = 10
+PIPE_DRAIN_GRACE_SECONDS = 5.0
+LIVE_WRITER_STOP_TIMEOUT_SECONDS = 2.0
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 
 class DelegateError(Exception):
@@ -1001,7 +1010,7 @@ def build_invocation(
             cmd.extend(["--model", model])
         if effort:
             cmd.extend(["--effort", effort])
-        cmd.extend(["-p", prompt, "--output-format", "json"])
+        cmd.extend(["-p", prompt, "--output-format", "stream-json"])
         cmd.extend(["--mode", "plan"] if mode == "read" else ["--dangerously-skip-permissions"])
         return cmd, stdin_input, env
 
@@ -1015,6 +1024,7 @@ def build_invocation(
         if session_id:
             cmd = [
                 binary,
+                "--no-daemon",
                 "exec",
                 "resume",
                 "--json",
@@ -1028,6 +1038,7 @@ def build_invocation(
         else:
             cmd = [
                 binary,
+                "--no-daemon",
                 "exec",
                 "--cd",
                 str(workspace),
@@ -1139,6 +1150,14 @@ def redact_command(command: list[str], prompt: str) -> list[str]:
     return ["<prompt>" if part == prompt else part for part in command]
 
 
+def split_lines_lf(text: str) -> list[str]:
+    if not text:
+        return []
+    if text.endswith("\n"):
+        text = text[:-1]
+    return [line.rstrip("\r") for line in text.split("\n")]
+
+
 def json_object(text: str) -> dict[str, Any] | None:
     stripped = text.strip()
     if not stripped:
@@ -1149,7 +1168,7 @@ def json_object(text: str) -> dict[str, Any] | None:
             return value
     except json.JSONDecodeError:
         pass
-    for line in reversed(stripped.splitlines()):
+    for line in reversed(split_lines_lf(stripped)):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
@@ -1161,7 +1180,7 @@ def json_object(text: str) -> dict[str, Any] | None:
 
 def json_events(text: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    for line in text.splitlines():
+    for line in split_lines_lf(text):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
@@ -1202,6 +1221,56 @@ def error_message(value: Any) -> str | None:
     return str(value)
 
 
+def parse_antigravity_output(
+    raw_out: str,
+    previous_session: str | None,
+) -> tuple[str | None, str, str | None, bool]:
+    session_id = previous_session
+    stream_session_id: str | None = None
+    result_obj: dict[str, Any] | None = None
+    saw_stream_event = False
+
+    for event in json_events(raw_out):
+        ev_name = event.get("event")
+        if ev_name in ("init", "step_update", "result"):
+            saw_stream_event = True
+        if ev_name in ("init", "step_update"):
+            cid = event.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                stream_session_id = cid
+            nested = event.get(ev_name)
+            if isinstance(nested, dict):
+                nested_cid = nested.get("conversation_id")
+                if isinstance(nested_cid, str) and nested_cid:
+                    stream_session_id = nested_cid
+        elif ev_name == "result" and isinstance(event.get("result"), dict):
+            result_obj = event["result"]
+
+    if result_obj is not None:
+        obj: dict[str, Any] | None = result_obj
+    elif saw_stream_event:
+        obj = None
+    else:
+        obj = json_object(raw_out)
+        if isinstance(obj, dict) and obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            obj = obj["result"]
+        elif isinstance(obj, dict) and obj.get("event") in ("init", "step_update"):
+            cid = obj.get("conversation_id") or nested_session_id(obj)
+            if isinstance(cid, str) and cid:
+                stream_session_id = cid
+            obj = None
+
+    if not obj:
+        return stream_session_id or session_id, "", "CLI did not return a JSON result", False
+
+    session_id = obj.get("conversation_id") or stream_session_id or session_id
+    response = str(obj.get("response") or "")
+    error = None
+    if obj.get("status") != "SUCCESS":
+        error = error_message(obj.get("error") or obj.get("status")) or "Antigravity did not report SUCCESS"
+    return session_id, response, error, True
+
+
 def parse_runner_output(
     runner: str,
     raw_out: str,
@@ -1214,16 +1283,14 @@ def parse_runner_output(
     error: str | None = None
     protocol_ok = True
 
-    if runner in ("claude", "workbuddy", "antigravity", "cursor"):
+    if runner == "antigravity":
+        session_id, response, error, protocol_ok = parse_antigravity_output(raw_out, previous_session)
+
+    elif runner in ("claude", "workbuddy", "cursor"):
         obj = json_object(raw_out)
         if not obj:
             protocol_ok = False
             error = "CLI did not return a JSON result"
-        elif runner == "antigravity":
-            session_id = obj.get("conversation_id") or session_id
-            response = str(obj.get("response") or "")
-            if obj.get("status") != "SUCCESS":
-                error = error_message(obj.get("error") or obj.get("status"))
         else:
             session_id = obj.get("session_id") or nested_session_id(obj) or session_id
             response = str(obj.get("result") or "")
@@ -1355,25 +1422,448 @@ def parse_runner_output(
     }
 
 
+def windows_system_directory() -> Path:
+    if os.name != "nt":
+        raise OSError("GetSystemDirectoryW is only available on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    buf_len = kernel32.GetSystemDirectoryW(None, 0)
+    if buf_len <= 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_unicode_buffer(buf_len)
+    written = kernel32.GetSystemDirectoryW(buf, buf_len)
+    if written <= 0 or written >= buf_len:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return Path(buf.value)
+
+
+class ProcessTreeGuard:
+    """Contain a spawned CLI and its descendants via Windows Job Object or POSIX process group."""
+
+    def __init__(self) -> None:
+        self._job_handle: int | None = None
+        self._kernel32: Any = None
+        self.job_active = False
+
+    def create(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _LARGE_INTEGER(ctypes.Structure):
+                _fields_ = [("QuadPart", ctypes.c_longlong)]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", _LARGE_INTEGER),
+                    ("PerJobUserTimeLimit", _LARGE_INTEGER),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                return False
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            ):
+                kernel32.CloseHandle(handle)
+                return False
+            self._kernel32 = kernel32
+            self._job_handle = handle
+            return True
+        except Exception:
+            return False
+
+    def assign(self, proc: subprocess.Popen[str]) -> bool:
+        if os.name != "nt" or not self._job_handle or self._kernel32 is None:
+            return False
+        try:
+            proc_handle = getattr(proc, "_handle", None)
+            if not proc_handle:
+                return False
+            ok = bool(self._kernel32.AssignProcessToJobObject(self._job_handle, int(proc_handle)))
+            self.job_active = ok
+            return ok
+        except Exception:
+            self.job_active = False
+            return False
+
+    def kill_tree(self, proc: subprocess.Popen[str], *, exit_code: int = 1) -> None:
+        if os.name == "nt":
+            if self.job_active and self._job_handle and self._kernel32 is not None:
+                try:
+                    self._kernel32.TerminateJobObject(self._job_handle, exit_code)
+                except Exception:
+                    pass
+                self.close()
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                return
+            self.close()
+            terminate_process(proc)
+            return
+
+        terminate_process(proc)
+
+    def close(self) -> None:
+        if self._job_handle and self._kernel32 is not None:
+            handle = self._job_handle
+            self._job_handle = None
+            self.job_active = False
+            try:
+                self._kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
 def terminate_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
-    try:
-        if os.name == "posix":
+    if os.name == "posix":
+        try:
             os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        proc.wait(timeout=3)
-        return
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        pass
-    try:
-        if os.name == "posix":
+            proc.wait(timeout=3)
+            return
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+        try:
             os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except ProcessLookupError:
+        except ProcessLookupError:
+            pass
+        return
+
+    taskkill_failed = False
+    try:
+        sys_dir = windows_system_directory()
+        taskkill: Path | None = sys_dir / "taskkill.exe"
+    except OSError:
+        sys_dir = None
+        taskkill = None
+    if taskkill is not None and taskkill.is_file() and sys_dir is not None:
+        taskkill_env = os.environ.copy()
+        win_dir = str(sys_dir.parent)
+        taskkill_env["SystemRoot"] = win_dir
+        taskkill_env["WINDIR"] = win_dir
+        try:
+            res = subprocess.run(
+                [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=taskkill_env,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode != 0:
+                taskkill_failed = True
+        except (OSError, subprocess.TimeoutExpired):
+            taskkill_failed = True
+    else:
+        taskkill_failed = True
+    try:
+        if taskkill_failed or proc.poll() is None:
+            if proc.poll() is None:
+                proc.kill()
+        proc.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def resolve_hc_mode() -> str:
+    raw = os.environ.get("OIL_DELEGATE_HC")
+    if raw is None or raw == "":
+        return "auto"
+    value = raw.strip().lower()
+    if value not in ("auto", "off"):
+        raise DelegateError(
+            f"Invalid OIL_DELEGATE_HC value '{raw}'; expected 'auto' or 'off'"
+        )
+    return value
+
+
+def resolve_hc_binary() -> tuple[str | None, str | None]:
+    try:
+        configured = os.environ.get("OIL_DELEGATE_HC_BIN", "").strip()
+        if configured:
+            expanded = Path(configured).expanduser()
+            if expanded.is_file():
+                return str(expanded.resolve()), None
+            found = shutil.which(configured)
+            if found:
+                return str(Path(found).resolve()), None
+            return None, f"OIL_DELEGATE_HC_BIN not found: {configured}"
+        found = shutil.which("hc")
+        if found:
+            return str(Path(found).resolve()), None
+        return None, "hc not found in PATH"
+    except Exception as exc:
+        return None, f"hc path resolution failed: {exc}"
+
+
+def should_open_hc_display(runner: str, hc_mode: str) -> bool:
+    return (
+        bool(os.environ.get("HC_TERMINAL_ID", "").strip())
+        and runner in HC_DISPLAY_RUNNERS
+        and hc_mode != "off"
+    )
+
+
+def write_hc_display_log(run_dir: Path, reason: str) -> None:
+    one_line = " ".join(str(reason).split()) or "failed to open hc display terminal"
+    (run_dir / "hc-display.log").write_text(one_line + "\n", encoding="utf-8")
+
+
+def build_hc_display_command(
+    hc_bin: str,
+    name: str,
+    workspace: Path,
+    run_dir: Path,
+    runner: str,
+    model: str | None,
+    mode: str,
+    pid: int,
+    timeout: int = DEFAULT_RUN_TIMEOUT,
+) -> list[str]:
+    return [
+        hc_bin,
+        "run",
+        "--bg",
+        "--no-notify",
+        "--name",
+        name,
+        "--cwd",
+        str(workspace),
+        "--",
+        sys.executable,
+        "-X",
+        "utf8",
+        str(HC_DISPLAY_SCRIPT),
+        "--run-dir",
+        str(run_dir),
+        "--runner",
+        runner,
+        "--model",
+        model or "",
+        "--mode",
+        mode,
+        "--workspace",
+        str(workspace),
+        "--pid",
+        str(pid),
+        "--timeout",
+        str(timeout),
+    ]
+
+
+def _run_hc_once(cmd: list[str], workspace: Path) -> tuple[bool, bool, str]:
+    """Run hc once with timeout. Returns (succeeded, allow_retry, reason)."""
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **popen_kwargs,
+        )
+        out, err = proc.communicate(timeout=HC_LAUNCH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                terminate_process(proc)
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+        return False, False, f"hc timed out after {HC_LAUNCH_TIMEOUT_SECONDS}s"
+    except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                terminate_process(proc)
+            except Exception:
+                pass
+        return False, True, f"hc launch error: {exc}"
+    if proc.returncode == 0:
+        return True, False, ""
+    detail = " ".join((err or out or "").split())[:300]
+    reason = f"hc exited {proc.returncode}: {detail}" if detail else f"hc exited {proc.returncode}"
+    return False, True, reason
+
+
+def launch_hc_display(
+    *,
+    runner: str,
+    model: str | None,
+    mode: str,
+    workspace: Path,
+    run_dir: Path,
+    run_id: str,
+    timeout: int = DEFAULT_RUN_TIMEOUT,
+) -> bool:
+    try:
+        if not HC_DISPLAY_SCRIPT.is_file():
+            write_hc_display_log(run_dir, f"hc_display.py not found: {HC_DISPLAY_SCRIPT}")
+            return False
+        hc_bin, missing_reason = resolve_hc_binary()
+        if not hc_bin:
+            write_hc_display_log(run_dir, missing_reason or "hc not found")
+            return False
+
+        app_prefix = "agy" if runner == "antigravity" else "codex"
+        base_name = f"{app_prefix}-{dt.datetime.now().strftime('%H%M%S')}"
+        pid = os.getpid()
+
+        first_cmd = build_hc_display_command(
+            hc_bin, base_name, workspace, run_dir, runner, model, mode, pid, timeout=timeout
+        )
+        ok, allow_retry, reason = _run_hc_once(first_cmd, workspace)
+        if ok:
+            return True
+        if allow_retry:
+            retry_name = f"{base_name}-{run_id[-4:]}"
+            retry_cmd = build_hc_display_command(
+                hc_bin, retry_name, workspace, run_dir, runner, model, mode, pid, timeout=timeout
+            )
+            ok, _, reason = _run_hc_once(retry_cmd, workspace)
+            if ok:
+                return True
+
+        write_hc_display_log(run_dir, reason)
+        return False
+    except Exception as exc:
+        write_hc_display_log(run_dir, f"hc display failed: {exc}")
+        return False
+
+
+def _write_stdin(pipe: Any, data: str) -> None:
+    try:
+        pipe.write(data)
+        pipe.flush()
+    except OSError:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _append_live_line(log_path: Path, line: str) -> None:
+    with open(log_path, "a", encoding="utf-8", errors="replace") as handle:
+        handle.write(line)
+        handle.flush()
+
+
+def _pump_reader(
+    stream: Any,
+    log_path: Path | None,
+    chunks: list[str],
+    live_queue: queue.SimpleQueue[tuple[Path, str] | None] | None,
+) -> None:
+    try:
+        while True:
+            line = stream.readline()
+            if not line:
+                break
+            chunks.append(line)
+            if live_queue is not None and log_path is not None:
+                live_queue.put((log_path, line))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _live_writer_worker(
+    live_queue: queue.SimpleQueue[tuple[Path, str] | None],
+    stop_event: threading.Event,
+) -> None:
+    disabled_paths: set[Path] = set()
+    while not stop_event.is_set():
+        try:
+            item = live_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+        log_path, line = item
+        if log_path in disabled_paths:
+            continue
+        try:
+            _append_live_line(log_path, line)
+        except OSError:
+            disabled_paths.add(log_path)
 
 
 def execute_run(
@@ -1383,6 +1873,7 @@ def execute_run(
     *,
     require_enabled: bool = True,
 ) -> int:
+    hc_mode = resolve_hc_mode()
     runner = canonical_runner(args.runner)
     if require_enabled and runner not in config.get("enabled_runners", []):
         raise DelegateError(f"Runner '{runner}' is not enabled; enable it with onboard or config")
@@ -1451,8 +1942,18 @@ def execute_run(
         "result": run_dir / "result.json",
     }
     paths["prompt"].write_text(prompt, encoding="utf-8")
+    display_active = False
+    if should_open_hc_display(runner, hc_mode):
+        display_active = launch_hc_display(
+            runner=runner,
+            model=model,
+            mode=args.mode,
+            workspace=workspace,
+            run_dir=run_dir,
+            run_id=run_id,
+            timeout=args.timeout,
+        )
     started_at = now_iso()
-    started = time.monotonic()
     raw_out = ""
     raw_err = ""
     exit_code = 1
@@ -1470,6 +1971,10 @@ def execute_run(
     elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         popen_args["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
+    started = time.monotonic()
+    run_deadline = started + args.timeout
+    tree_guard = ProcessTreeGuard()
+    tree_guard.create()
     try:
         proc = subprocess.Popen(
             command,
@@ -1483,17 +1988,88 @@ def execute_run(
             env=env,
             **popen_args,
         )
+        tree_guard.assign(proc)
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        live_queue: queue.SimpleQueue[tuple[Path, str] | None] | None = None
+        live_stop: threading.Event | None = None
+        live_writer_thread: threading.Thread | None = None
+        if display_active:
+            live_queue = queue.SimpleQueue()
+            live_stop = threading.Event()
+            live_writer_thread = threading.Thread(
+                target=_live_writer_worker,
+                args=(live_queue, live_stop),
+                daemon=True,
+            )
+            live_writer_thread.start()
+
+        stdin_thread: threading.Thread | None = None
+        if stdin_input is not None:
+            stdin_thread = threading.Thread(
+                target=_write_stdin, args=(proc.stdin, stdin_input), daemon=True
+            )
+            stdin_thread.start()
+        elif proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        out_thread = threading.Thread(
+            target=_pump_reader,
+            args=(proc.stdout, paths["events"] if display_active else None, out_chunks, live_queue),
+            daemon=True,
+        )
+        err_thread = threading.Thread(
+            target=_pump_reader,
+            args=(proc.stderr, paths["stderr"] if display_active else None, err_chunks, live_queue),
+            daemon=True,
+        )
+        out_thread.start()
+        err_thread.start()
+
+        timed_out = False
+        remaining = max(0.0, run_deadline - time.monotonic())
         try:
-            raw_out, raw_err = proc.communicate(input=stdin_input, timeout=args.timeout)
-            exit_code = proc.returncode
+            exit_code = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            terminate_process(proc)
-            raw_out, raw_err = proc.communicate()
+            timed_out = True
             exit_code = 124
+
+        if timed_out:
+            tree_guard.kill_tree(proc, exit_code=124)
+            drain_deadline = time.monotonic() + PIPE_DRAIN_GRACE_SECONDS
+            out_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+            err_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+        else:
+            remaining_after = max(0.0, run_deadline - time.monotonic())
+            drain_deadline = time.monotonic() + min(PIPE_DRAIN_GRACE_SECONDS, remaining_after)
+            out_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+            err_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+            if tree_guard.job_active:
+                tree_guard.kill_tree(proc, exit_code=exit_code)
+                if out_thread.is_alive() or err_thread.is_alive():
+                    post_kill_deadline = time.monotonic() + PIPE_DRAIN_GRACE_SECONDS
+                    out_thread.join(timeout=max(0.0, post_kill_deadline - time.monotonic()))
+                    err_thread.join(timeout=max(0.0, post_kill_deadline - time.monotonic()))
+
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=0.2)
+
+        if live_writer_thread is not None and live_queue is not None and live_stop is not None:
+            live_queue.put(None)
+            live_writer_thread.join(timeout=LIVE_WRITER_STOP_TIMEOUT_SECONDS)
+            live_stop.set()
+
+        raw_out = "".join(out_chunks)
+        raw_err = "".join(err_chunks)
+        if timed_out:
             raw_err = f"{raw_err}\nTimeout expired after {args.timeout}s".strip()
     except OSError as exc:
         raw_err = str(exc)
         exit_code = 127
+    finally:
+        tree_guard.close()
 
     raw_out = raw_out or ""
     raw_err = raw_err or ""
@@ -1660,6 +2236,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     state_dir = resolve_state_dir(args.home)
     try:
+        resolve_hc_mode()
         if args.command == "onboard":
             return cmd_onboard(args, state_dir)
         if args.command == "config":

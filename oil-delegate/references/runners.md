@@ -15,6 +15,7 @@
 - [Kimi Code](#kimi-code)
 - [Cursor](#cursor)
 - [失败处理](#失败处理)
+- [Herdr 显示终端](#herdr-显示终端)
 
 ## 共同约束
 
@@ -56,11 +57,11 @@
 ## Antigravity
 
 - 发现：`agy`，Runner 名为 `antigravity`，接受 `agy`、`anti`。
-- 新建：`agy -p <prompt> --output-format json`；续接增加 `--conversation <conversation_id>`。
+- 新建：`agy -p <prompt> --output-format stream-json`；续接增加 `--conversation <conversation_id>`。
 - 模型与思考强度：`--model <model>`（新建与 `--conversation` 续接均生效）；`--effort <level>`（`low|medium|high|xhigh|max`）。`models --runner agy` 调用 `agy models` 解析模型 ID 与显示名（如 `gemini-4-carbon-high` 已包含档位后缀，通常直接传 `--model` 即可）。
 - read：`--mode plan`。
 - write：`--dangerously-skip-permissions`。
-- 解析：`conversation_id`、`response`、`status`；只有 `SUCCESS` 可视为协议成功。
+- 解析：JSONL 流最后一条 `{"event": "result", "result": {...}}` 中的 `result` 对象，读取 `conversation_id`、`response`、`status`（只有 `SUCCESS` 可视为协议成功）；缺少 `result` 事件时按缺少 JSON 结果判失败，同时从 `init`/`step_update` 取 `conversation_id`；仍兼容旧版单对象 JSON 输出。
 - 认证：headless 使用缓存凭据，需先通过官方交互式 `agy` 完成认证；未认证时应报错而不是等待输入。
 
 官方参考：[Antigravity Headless Mode](https://antigravity.google/docs/cli/headless/)。
@@ -68,11 +69,11 @@
 ## Codex
 
 - 发现：macOS 优先检测 ChatGPT App 内置的 `Contents/Resources/codex-cli/bin/codex`（`/Applications` 与 `~/Applications`），不存在时回退到 `codex`（仍可通过 `OIL_DELEGATE_CODEX_BIN` 或 `config --set-bin codex=...` 覆盖）。
-- 新建：`codex exec --cd <workspace> --json --skip-git-repo-check ... -`，prompt 从 stdin 传入。
+- 新建：`codex --no-daemon exec --cd <workspace> --json --skip-git-repo-check ... -`，prompt 从 stdin 传入。
 - 模型与思考强度：`--model <model>`（`codex exec` 新建与 `codex exec resume` 续接均支持，置于 `<thread_id> -` 之前）；思考强度通过 `-c model_reasoning_effort="<level>"` 透传。无非交互 `models` 子命令（交互式可用 `/model` 查看）。
 - read：新会话使用 `--sandbox read-only`；续接使用 `-c sandbox_mode="read-only"`。
 - write：`--dangerously-bypass-approvals-and-sandbox`。
-- 续接：`codex exec resume --json ... <thread_id> -`，read 续接保留只读沙箱，write 续接使用最高权限。
+- 续接：`codex --no-daemon exec resume --json ... <thread_id> -`，read 续接保留只读沙箱，write 续接使用最高权限。
 - 解析：JSONL 中的 `thread.started`、`item.completed` agent message、`turn.failed` 和 `error`。
 - 认证：沿用 Codex CLI 默认配置与登录，不复制其他目录的 provider 设置。
 
@@ -148,3 +149,13 @@
 - **输出无法解析**：同时保留协议错误、stderr、原始 stdout 和退出码；先确认实际 CLI 版本与输出格式，不把空响应当成功。
 - **超时**：保留部分事件与结果，清理进程后不盲目重试。先缩小任务或确认是否卡在认证、权限或网络。
 - **续接失败**：核对 Runner、session ID、cwd 和会话归属；跨 Runner 必须新建任务。
+
+## Herdr 显示终端
+
+- **什么时候开**：同时满足以下三个条件时，`delegate.py` 会在启动 CLI 之前通过 `hc`（取 `OIL_DELEGATE_HC_BIN` 或 `PATH` 中的 `hc`）在后台打开一个显示终端，实时展示运行进度与状态：
+  1. 环境变量 `HC_TERMINAL_ID` 非空；
+  2. 执行器为 `codex` 或 `antigravity`（`agy`）；
+  3. 环境变量 `OIL_DELEGATE_HC` 不是 `off`（未设置或为空值 `""` 时均等同默认 `auto`；传入其他非空值会报错退出）。
+- **如何关闭**：设置 `OIL_DELEGATE_HC=off` 即可关闭自动开显示终端，回到原来的静默收集输出模式。
+- **独立性与容错**：在 Herdr 中手动关掉该显示终端不会停止正在运行的子 Agent 任务；若 `hc` 未找到、启动失败或超时，`delegate.py` 仅在运行目录写入一行 `hc-display.log`，委托任务照常执行。
+- **父进程监控**：Windows 上 `hc_display.py` 通过启动时打开的进程句柄等待 `delegate.py` 退出（拿不到句柄时退回进程号轮询并设 `--timeout + 60s` 上限）；POSIX 在缺少 `pidfd_open` 的平台（如 macOS）采用进程号轮询（POSIX 实机验证不在 v1 范围）。
