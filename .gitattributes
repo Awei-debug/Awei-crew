@@ -1,0 +1,2 @@
+# 文件一律 LF 换行（原件就是 LF），不受本机 core.autocrlf=true 影响
+* text=auto eol=lf

@@ -1,0 +1,7 @@
+# 只纳入 oil-* 技能；archify、synced 等其他内容不进本仓库
+/*
+!/.gitignore
+!/.gitattributes
+!/oil-*/
+__pycache__/
+*.py[cod]
