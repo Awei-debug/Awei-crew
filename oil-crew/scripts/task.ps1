@@ -1,0 +1,463 @@
+# 按项目配置（工具目录里的 crew.json）执行多 Agent 协作任务流程的通用脚本。
+# 用法：pwsh -NoProfile -File <oil-crew>\scripts\task.ps1 <命令> -Task <任务号> [-Root <工具目录>] [参数]
+#   start     从主分支建分支 agent/<任务号> 和工作树 wt\<任务号>，记下基线，把任务卡模板复制成 tasks\<任务号>\card.md
+#   prompt    -Template <模板名> -Name <名> [-Round <轮次>] [-Ids <问题编号>] [-Extra <补充说明>] [-Items <问题清单文件>]
+#             用技能里 templates\<模板名>.md 生成 tasks\<任务号>\prompts\<名>.md；RULES TASK WT BRANCH BASE HEAD PREV CARD 自动填
+#   run       -Runner agy|codex -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
+#             经 run-delegate.ps1 调用（agy 写，codex 只读），提示词默认是 prompts\<名>.md；
+#             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
+#   check     -Name <名> [-ReadOnly]
+#             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
+#             按 crew.json 的 test_rules 查不许删测试（未配置则跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
+#   test      -Name <名>    在工作树里跑 crew.json 配置的 test_command，输出进 logs\<名>.log，按退出码或 SUITE 行汇总打印一行结论
+#   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 只查主分支、HEAD 和分支（主控自己的改动）
+#   squash    -MessageFile <文件> [-Onto <提交>]
+#             留备份分支 agent/<任务号>-wip，把 -Onto（默认基线）之后的提交压成一个，并核对树不变
+# 每个命令只打印结论，细节在 tasks\<任务号>\logs\ 和 checks\。退出码：0 通过；1 检查、运行或测试没过；2 用法或环境错误。
+param(
+    [Parameter(Mandatory, Position = 0)]
+    [ValidateSet('start', 'prompt', 'run', 'check', 'test', 'snapshot', 'squash')][string]$Command,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Task,
+    [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Name = '',
+    [ValidateSet('agy', 'codex')][string]$Runner = 'agy',
+    [string]$PromptFile = '',
+    [switch]$Resume,
+    [int]$GuardMinutes = 60,
+    [switch]$ReadOnly,
+    [string]$Template = '',
+    [string]$Round = '',
+    [string]$Ids = '',
+    [string]$Extra = '',
+    [string]$Items = '',
+    [switch]$Force,
+    [string]$MessageFile = '',
+    [string]$Onto = '',
+    [string]$Repo = '',
+    [string]$Root = (Get-Location).Path,
+    [string]$Delegate = (Join-Path $PSScriptRoot 'run-delegate.ps1'),
+    [string]$Build = ''
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false   # git 等外部命令的退出码由下面自己判断
+
+$origCwd = (Get-Location).Path
+function Resolve-Abs([string]$PathValue, [string]$BaseDir) {
+    if ([IO.Path]::IsPathRooted($PathValue)) { return [IO.Path]::GetFullPath($PathValue) }
+    [IO.Path]::GetFullPath((Join-Path $BaseDir $PathValue))
+}
+
+function Quote-PsSingle([string]$Value) {
+    "'" + $Value.Replace("'", "''") + "'"
+}
+
+$Root       = Resolve-Abs $Root $origCwd
+$crewFile   = Join-Path $Root 'crew.json'
+$skillRoot  = Split-Path -Parent $PSScriptRoot
+$templates  = Join-Path $skillRoot 'templates'
+$wt         = Join-Path $Root "wt\$Task"
+$dir        = Join-Path $Root "tasks\$Task"
+$branch     = "agent/$Task"
+$stateFile  = Join-Path $dir 'state.json'
+$card       = Join-Path $dir 'card.md'
+$textFile   = '\.(py|md|json|jsonl|ps1|txt|toml|ya?ml|svg|sh|cfg|ini)$'
+
+function Invoke-Git([string[]]$GitArgs) {
+    # 返回 stdout 的非空行；失败时连同 stderr 一起抛出
+    $ErrorActionPreference = 'Continue'
+    $out = & git -c core.quotepath=false --no-optional-locks @GitArgs 2>&1
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { throw "git $($GitArgs -join ' ') 失败（退出码 $code）：$((@($out) | ForEach-Object { "$_" }) -join ' / ')" }
+    @($out | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } | Where-Object { $_ -ne '' })
+}
+
+function Need([string]$Value, [string]$What) { if (-not $Value) { throw "$Command 需要 $What" } }
+
+function Read-State {
+    if (-not (Test-Path -LiteralPath $stateFile)) { throw "没有 ${stateFile}：先运行 start" }
+    Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+}
+
+function Save-State($State) {
+    $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $stateFile -Encoding utf8NoBOM
+}
+
+function Get-Allow {
+    # 任务卡里 ```allow 代码块的内容：每行一个仓库相对路径，可以用 *，# 开头的行是注释
+    if (-not (Test-Path -LiteralPath $card)) { throw "没有任务卡 $card" }
+    $allow = [System.Collections.Generic.List[string]]::new()
+    $inBlock = $false
+    foreach ($line in Get-Content -LiteralPath $card -Encoding utf8) {
+        $t = $line.Trim()
+        if (-not $inBlock) { if ($t -eq '```allow') { $inBlock = $true }; continue }
+        if ($t.StartsWith('```')) { break }
+        if ($t -and -not $t.StartsWith('#')) { $allow.Add($t.Replace('\', '/')) }
+    }
+    if ($allow.Count -eq 0) { throw ('任务卡 ' + $card + ' 里没有 ```allow 代码块，或者它是空的') }
+    $allow
+}
+
+function Test-Allowed([string]$File, [string[]]$Allow) {
+    foreach ($p in $Allow) { if ($File -like $p) { return $true } }
+    $false
+}
+
+function Get-TestNameCounts([string[]]$Lines, [regex]$Pattern) {
+    $counts = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+    foreach ($m in ($Lines | Select-String -Pattern $Pattern)) {
+        $match = $m.Matches[0]
+        $cap = $match.Groups | Select-Object -Skip 1 | Where-Object { $_.Success -and $_.Value -ne '' } | Select-Object -First 1
+        $name = if ($cap) { $cap.Value } else { $match.Value }
+        $prev = 0
+        $null = $counts.TryGetValue($name, [ref]$prev)
+        $counts[$name] = $prev + 1
+    }
+    $counts
+}
+
+function Expand-TestTokens([string]$Text, [string]$PyPath) {
+    if ($Text.Contains('{{PYTHON}}') -and -not $PyPath) {
+        throw "$crewFile 缺少 python 字段（test_command 引用了 {{PYTHON}}）"
+    }
+    $res = $Text.Replace('{{WT}}', $wt).Replace('{{PYTHON}}', $PyPath).Replace('{{REPO}}', $Repo)
+    $res.Replace('{{ROOT}}', $Root).Replace('{{TASK}}', $Task).Replace('{{BRANCH}}', $branch).Replace('{{MAIN_BRANCH}}', $mainBranch)
+}
+
+function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')][string]$Mode = 'scope') {
+    # scope：开发跑完；readonly：审查跑完或压缩前，什么都不许改；refs：只查主分支、HEAD 和分支
+    $s = Read-State
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $master = @(Invoke-Git @('-C', $Repo, 'rev-parse', "refs/heads/$mainBranch"))[0]
+    if ($master -ne $s.base) { $problems.Add("MASTER_MOVED $mainBranch 现在是 $master，任务开始时是 $($s.base)") }
+    $head = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
+    if ($head -ne $s.head) { $problems.Add("HEAD_MOVED HEAD 是 $head，应当停在 $($s.head)") }
+    $cur = @(Invoke-Git @('-C', $wt, 'rev-parse', '--abbrev-ref', 'HEAD'))[0]
+    if ($cur -ne $branch) { $problems.Add("WRONG_BRANCH 当前是 $cur，应当是 $branch") }
+
+    $changed   = @(Invoke-Git @('-C', $wt, 'diff', '--name-only', 'HEAD'))
+    $deleted   = @(Invoke-Git @('-C', $wt, 'diff', '--name-only', '--diff-filter=D', 'HEAD'))
+    $untracked = @(Invoke-Git @('-C', $wt, 'ls-files', '--others', '--exclude-standard'))
+    $all       = @($changed) + @($untracked)
+    $present   = @($all | Where-Object { $deleted -notcontains $_ })
+    $skipTestTag = ''
+    if ($Mode -eq 'readonly') {
+        foreach ($f in $all) { $problems.Add("CHANGED $f（这一步不许有任何改动）") }
+    } elseif ($Mode -eq 'scope') {
+        $allow = @(Get-Allow)
+        foreach ($f in $all) { if (-not (Test-Allowed $f $allow)) { $problems.Add("OUT_OF_SCOPE $f") } }
+        foreach ($f in $deleted) { $problems.Add("DELETED $f") }
+        foreach ($f in @($present | Where-Object { $_ -match $textFile })) {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $wt $f))
+            # 若仓库启用了 .gitattributes eol=lf，提交时会自动转成 LF，所以 CRLF 只提示，不拦
+            if ([Array]::IndexOf($bytes, [byte]13) -ge 0) { $notes.Add("NOTE CRLF $f（若配置了 eol=lf，提交时会转成 LF）") }
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $problems.Add("BOM $f") }
+        }
+        if ($hasTestRules) {
+            $trackedTests = @($changed | Where-Object { $testFileRegex.IsMatch($_) -and $deleted -notcontains $_ })
+            foreach ($f in $trackedTests) {
+                $old = @(Invoke-Git @('-C', $wt, 'show', "HEAD:$f"))
+                $new = @(Get-Content -LiteralPath (Join-Path $wt $f) -Encoding utf8)
+                $oldCounts = Get-TestNameCounts $old $testNameRegex
+                $newCounts = Get-TestNameCounts $new $testNameRegex
+                $gone = [System.Collections.Generic.List[string]]::new()
+                foreach ($entry in ($oldCounts.GetEnumerator() | Sort-Object Key)) {
+                    $newCount = 0
+                    $null = $newCounts.TryGetValue($entry.Key, [ref]$newCount)
+                    if ($newCount -lt $entry.Value) {
+                        $missingCount = $entry.Value - $newCount
+                        $gone.Add($(if ($entry.Value -gt 1) { "$($entry.Key)(x$missingCount)" } else { $entry.Key }))
+                    }
+                }
+                # 改名或同文件同名减少也会报在这里：主控确认后可用 snapshot -Force 提交
+                if ($gone.Count) { $problems.Add("TEST_REMOVED $f：$($gone -join ', ')") }
+                if ($null -ne $testAssertRegex) {
+                    $before = @($old | Select-String -Pattern $testAssertRegex).Count
+                    $after = @($new | Select-String -Pattern $testAssertRegex).Count
+                    if ($after -lt $before) { $notes.Add("NOTE $f 的断言行从 $before 减到 $after，请审查看有没有放宽") }
+                }
+            }
+        } else {
+            $notes.Add('NOTE 未配置 test_rules，跳过删测试检查')
+            $skipTestTag = ' [跳过删测试检查：未配置 test_rules]'
+        }
+    }
+    $stat = (@(Invoke-Git @('-C', $wt, 'diff', '--shortstat', 'HEAD')) -join ' ').Trim()
+    $summary = "$Label changed=$($changed.Count) untracked=$($untracked.Count)" + $(if ($stat) { " ($stat)" } else { '' }) + $skipTestTag
+    $verdict = if ($problems.Count) { "CHECK_FAILED $($problems.Count) $summary" } else { "CHECK_OK $summary" }
+    $display = @($problems) + @($notes) + @($verdict)
+    New-Item -ItemType Directory -Force -Path (Join-Path $dir 'checks') | Out-Null
+    (@($display) + "changed: $($changed -join ', ')" + "untracked: $($untracked -join ', ')") |
+        Set-Content -LiteralPath (Join-Path $dir "checks\$Label.txt") -Encoding utf8NoBOM
+    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Lines = $display }
+}
+
+try {
+    if (-not (Test-Path -LiteralPath $crewFile)) {
+        throw "缺少项目配置文件 $crewFile：请先在工具目录创建 crew.json（可用 init.ps1 生成），或用 -Root 指定工具目录"
+    }
+    try {
+        $crew = Get-Content -LiteralPath $crewFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    } catch {
+        throw "无法解析 ${crewFile}：$($_.Exception.Message)"
+    }
+    if ($crew -isnot [hashtable]) { throw "$crewFile 必须是 JSON 对象" }
+
+    if ($Repo) {
+        $Repo = Resolve-Abs $Repo $origCwd
+    } else {
+        $repoCfg = [string]$crew.repo
+        if (-not $repoCfg -or -not $repoCfg.Trim()) { throw "$crewFile 缺少 repo 字段，且未传 -Repo" }
+        $Repo = Resolve-Abs $repoCfg.Trim() $Root
+    }
+
+    if ($crew.ContainsKey('main_branch') -and $null -ne $crew.main_branch) {
+        $mainBranch = ([string]$crew.main_branch).Trim()
+        if (-not $mainBranch) { throw "$crewFile 的 main_branch 不能为空" }
+    } else {
+        $mainBranch = 'master'
+    }
+
+    $py = ''
+    if ($crew.ContainsKey('python') -and $null -ne $crew.python) {
+        $py = ([string]$crew.python).Trim()
+        if ($py -and -not [IO.Path]::IsPathRooted($py) -and ($py.Contains('\') -or $py.Contains('/'))) {
+            $py = Resolve-Abs $py $Root
+        }
+    }
+
+    $rules = if ($crew.ContainsKey('rules') -and $null -ne $crew.rules) { ([string]$crew.rules).Trim() } else { '' }
+    $testCommand = $crew.test_command
+
+    $hasTestRules = $false
+    [regex]$testFileRegex = $null
+    [regex]$testNameRegex = $null
+    [regex]$testAssertRegex = $null
+    if ($crew.ContainsKey('test_rules') -and $null -ne $crew.test_rules) {
+        if ($crew.test_rules -isnot [hashtable]) { throw "$crewFile 的 test_rules 必须是 JSON 对象" }
+        $fp = if ($crew.test_rules.ContainsKey('file_pattern') -and $null -ne $crew.test_rules.file_pattern) { [string]$crew.test_rules.file_pattern } else { '' }
+        $np = if ($crew.test_rules.ContainsKey('name_pattern') -and $null -ne $crew.test_rules.name_pattern) { [string]$crew.test_rules.name_pattern } else { '' }
+        $ap = if ($crew.test_rules.ContainsKey('assert_pattern') -and $null -ne $crew.test_rules.assert_pattern) { [string]$crew.test_rules.assert_pattern } else { '' }
+        if ($fp -or $np) {
+            if (-not $fp -or -not $np) { throw "$crewFile 的 test_rules 需要同时配置 file_pattern 和 name_pattern" }
+            try {
+                $testFileRegex = [regex]::new($fp)
+                $testNameRegex = [regex]::new($np)
+                if ($ap) { $testAssertRegex = [regex]::new($ap) }
+            } catch {
+                throw "$crewFile 的 test_rules 正则表达式无效：$($_.Exception.Message)"
+            }
+            $hasTestRules = $true
+        }
+    }
+
+    switch ($Command) {
+    'start' {
+        if (Test-Path -LiteralPath $wt) { throw "$wt 已经存在" }
+        if (Test-Path -LiteralPath $stateFile) { throw "$stateFile 已经存在" }
+        if (@(Invoke-Git @('-C', $Repo, 'branch', '--list', $branch)).Count) { throw "分支 $branch 已经存在" }
+        $base = @(Invoke-Git @('-C', $Repo, 'rev-parse', "refs/heads/$mainBranch"))[0]
+        foreach ($d in 'logs', 'checks', 'prompts') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $d) | Out-Null }
+        Invoke-Git @('-C', $Repo, 'worktree', 'add', '-b', $branch, $wt, $base) | Out-Null
+        Save-State ([ordered]@{ task = $Task; base = $base; head = $base; snapshots = @(); sessions = [ordered]@{} })
+        if (-not (Test-Path -LiteralPath $card)) { Copy-Item -LiteralPath (Join-Path $templates 'task-card.md') -Destination $card }
+        "STARTED $Task base=$($base.Substring(0, 7)) worktree=$wt"
+        '下一步：填好任务卡（含 ```allow 代码块）' + $card + '，再用 test -Name base 记下基线结果'
+    }
+    'prompt' {
+        Need $Template '-Template'
+        Need $Name '-Name'
+        $s = Read-State
+        $tplPath = Join-Path $templates "$Template.md"
+        if (-not (Test-Path -LiteralPath $tplPath)) { throw "没有模板 $tplPath" }
+        $text = Get-Content -LiteralPath $tplPath -Raw -Encoding utf8
+        $snaps = @($s.snapshots)
+        $values = [ordered]@{
+            RULES = $rules
+            TASK = $Task; WT = $wt; BRANCH = $branch; BASE = $s.base; HEAD = $s.head
+            PREV = $(if ($snaps.Count -ge 2) { $snaps[-2].sha } else { $s.base })
+            N = $Round; IDS = $Ids; EXTRA = $Extra
+        }
+        if ($text.Contains('{{CARD}}')) {
+            if (-not (Test-Path -LiteralPath $card)) { throw "模板要用任务卡，但没有 $card" }
+            $values.CARD = (Get-Content -LiteralPath $card -Raw -Encoding utf8).Trim()
+        }
+        if ($text.Contains('{{ITEMS}}')) {
+            Need $Items '-Items <问题清单文件>'
+            $itemsPath = Resolve-Abs $Items $origCwd
+            $values.ITEMS = (Get-Content -LiteralPath $itemsPath -Raw -Encoding utf8).Trim()
+        }
+        foreach ($k in @($values.Keys)) {
+            $v = [string]$values[$k]
+            if ($text.Contains("{{$k}}") -and -not $v -and $k -ne 'EXTRA') { throw "模板里的 {{$k}} 没有给值" }
+            $text = $text.Replace("{{$k}}", $v)
+        }
+        $left = @([regex]::Matches($text, '\{\{[A-Z_]+\}\}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+        if ($left.Count) { throw "模板里还有不认识的占位符：$($left -join ' ')" }
+        if ($text.Length -ge 30000) { throw "提示词有 $($text.Length) 个字符，超过 30000（命令行长度的上限）" }
+        $out = Join-Path $dir "prompts\$Name.md"
+        Set-Content -LiteralPath $out -Value $text -Encoding utf8NoBOM -NoNewline
+        "PROMPT $out chars=$($text.Length)"
+    }
+    'run' {
+        Need $Name '-Name'
+        if (-not $py) { throw "$crewFile 缺少 python 字段" }
+        $s = Read-State
+        $prompt = if ($PromptFile) { Resolve-Abs $PromptFile $origCwd } else { Join-Path $dir "prompts\$Name.md" }
+        if (-not (Test-Path -LiteralPath $prompt)) { throw "没有提示词文件 $prompt" }
+        $head = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
+        if ($head -ne $s.head) { throw "HEAD 是 $head，不在最近的快照 $($s.head) 上" }
+        if (@(Invoke-Git @('-C', $wt, 'status', '--porcelain')).Count) { throw '工作树有没提交的改动：先 snapshot' }
+        $log = Join-Path $dir "logs\$Name.log"
+        $exitFile = Join-Path $dir "logs\$Name.exit"
+        if (Test-Path -LiteralPath $exitFile) { throw "$exitFile 已经存在：换一个 -Name" }
+        $mode = if ($Runner -eq 'codex') { 'read' } else { 'write' }
+        $session = ''
+        if ($Resume) {
+            $session = [string]$s.sessions[$Runner]
+            if (-not $session) { throw "state.json 里没有 $Runner 的会话号，不能 -Resume" }
+        }
+        $delegatePath = Resolve-Abs $Delegate $origCwd
+        $dArgs = @('-NoProfile', '-File', $delegatePath, '-Runner', $Runner, '-Mode', $mode, '-Workspace', $wt,
+                   '-PromptFile', $prompt, '-GuardMinutes', [string]$GuardMinutes)
+        if ((Get-Command -Name $delegatePath).Parameters.ContainsKey('Root')) { $dArgs += @('-Root', $Root) }
+        if ($session) { $dArgs += @('-Session', $session) }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Push-Location -LiteralPath $Root
+        try {
+            & pwsh @dArgs *> $log
+            $code = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        $secs = [int]$sw.Elapsed.TotalSeconds
+        "exit=$code seconds=$secs" | Set-Content -LiteralPath $exitFile -Encoding utf8NoBOM
+
+        $runTxt = Join-Path $dir "checks\$Name.run.txt"
+        $delegateConfig = Join-Path $Root 'oil-delegate\config.json'
+        $pArgs = @('-I', '-X', 'utf8', (Join-Path $PSScriptRoot 'parse_run.py'), '--log', $log,
+                   '--exit-file', $exitFile, '--runner', $Runner, '--mode', $mode, '--config', $delegateConfig)
+        if ($session) { $pArgs += @('--session', $session) }
+        & $py @pArgs > $runTxt
+        $runOk = ($LASTEXITCODE -eq 0)
+        $parsed = @(Get-Content -LiteralPath $runTxt -Encoding utf8)
+        function Get-Field([string]$Key) {
+            $m = @($parsed | Where-Object { $_.StartsWith("$Key=") })
+            if ($m.Count) { $m[0].Substring($Key.Length + 1) } else { '' }
+        }
+        $sid = Get-Field 'session_id'
+        if ($sid -and $sid -ne 'None') { $s.sessions[$Runner] = $sid; Save-State $s }
+        if ($runOk) {
+            $rv = Get-Field 'review_verdict'
+            "$($parsed[-1]) $Runner ${secs}s session=$sid" + $(if ($rv) { " review=$rv" } else { '' })
+            "  output: $(Get-Field 'output_path')"
+        } else {
+            $parsed
+        }
+        $r = Invoke-Check -Label $Name -Mode $(if ($Runner -eq 'codex') { 'readonly' } else { 'scope' })
+        $r.Lines
+        if (-not ($runOk -and $r.Ok)) { exit 1 }
+    }
+    'check' {
+        Need $Name '-Name'
+        $r = Invoke-Check -Label $Name -Mode $(if ($ReadOnly) { 'readonly' } else { 'scope' })
+        $r.Lines
+        if (-not $r.Ok) { exit 1 }
+    }
+    'test' {
+        Need $Name '-Name'
+        $null = Read-State
+        $log = Join-Path $dir "logs\$Name.log"
+        if (Test-Path -LiteralPath $log) { throw "$log 已经存在：换一个 -Name" }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($Build) {
+            $buildPath = Resolve-Abs $Build $origCwd
+            & pwsh -NoProfile -File $buildPath -Source $wt *> $log
+            $code = $LASTEXITCODE
+        } else {
+            if ($testCommand -isnot [string] -or -not $testCommand.Trim()) {
+                throw "$crewFile 的 test_command 必须是非空字符串"
+            }
+            Push-Location -LiteralPath $wt
+            try {
+                $expanded = Expand-TestTokens $testCommand $py
+                $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
+                $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+                & pwsh -NoProfile -EncodedCommand $enc *> $log
+                $code = $LASTEXITCODE
+            } finally {
+                Pop-Location
+            }
+        }
+        $secs = [int]$sw.Elapsed.TotalSeconds
+        $text = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log -Encoding utf8) } else { @() }
+        # 若测试输出包含 SUITE 汇总行，则沿用既有格式汇总和各套件耗时；通过与否只按退出码判断
+        $suites = @($text | Select-String -Pattern '^SUITE (\S+) ran=(\d+) failed=(\d+) skipped=(\d+) seconds=([\d.]+) (OK|FAILED)$')
+        if ($suites.Count) {
+            $total = 0; $failed = 0; $skipped = 0
+            $per = foreach ($m in $suites) {
+                $g = $m.Matches[0].Groups
+                $total += [int]$g[2].Value; $failed += [int]$g[3].Value; $skipped += [int]$g[4].Value
+                "$($g[1].Value) $($g[2].Value) $($g[5].Value)s" + $(if ($g[6].Value -ne 'OK') { ' FAILED' } else { '' })
+            }
+            $summary = "$($total - $failed)/$total skipped=$skipped wall=${secs}s | $($per -join ' | ')"
+            if ($code -eq 0) { "TEST_OK $summary" } else { "TEST_FAILED $summary（日志 $log）"; exit 1 }
+        } else {
+            if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）"; exit 1 }
+        }
+    }
+    'snapshot' {
+        Need $Name '-Name'
+        $s = Read-State
+        if (@($s.snapshots | Where-Object { $_.name -eq $Name }).Count) { throw "快照名 $Name 已经用过" }
+        $r = Invoke-Check -Label "$Name-snapshot" -Mode $(if ($Force) { 'refs' } else { 'scope' })
+        $r.Lines
+        if (-not $r.Ok) { exit 1 }
+        if (-not @(Invoke-Git @('-C', $wt, 'status', '--porcelain')).Count) { throw '没有改动可以提交' }
+        Invoke-Git @('-C', $wt, 'add', '-A') | Out-Null
+        Invoke-Git @('-C', $wt, 'commit', '-q', '-m', "wip(${Task}): $Name") | Out-Null
+        $sha = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
+        $s.head = $sha
+        $s.snapshots = @($s.snapshots) + @([ordered]@{ name = $Name; sha = $sha })
+        Save-State $s
+        "SNAPSHOT $Name $($sha.Substring(0, 7))"
+    }
+    'squash' {
+        Need $MessageFile '-MessageFile'
+        $msgPath = Resolve-Abs $MessageFile $origCwd
+        if (-not (Test-Path -LiteralPath $msgPath)) { throw "没有提交信息文件 $msgPath" }
+        $s = Read-State
+        $r = Invoke-Check -Label 'squash' -Mode 'readonly'
+        $r.Lines
+        if (-not $r.Ok) { exit 1 }
+        $target = if ($Onto) { @(Invoke-Git @('-C', $wt, 'rev-parse', $Onto))[0] } else { $s.base }
+        try { Invoke-Git @('-C', $wt, 'merge-base', '--is-ancestor', $target, 'HEAD') | Out-Null }
+        catch { throw "$target 不是 HEAD 的祖先" }
+        $tree = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD^{tree}'))[0]
+        $wip = "$branch-wip"
+        Invoke-Git @('-C', $wt, 'branch', $wip, 'HEAD') | Out-Null
+        Invoke-Git @('-C', $wt, 'reset', '-q', '--soft', $target) | Out-Null
+        Invoke-Git @('-C', $wt, 'commit', '-q', '-F', $msgPath) | Out-Null
+        $sha = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
+        $newTree = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD^{tree}'))[0]
+        if ($newTree -ne $tree) { throw "压缩后的树 $newTree 和压缩前的 $tree 不一样；原来的提交链在 $wip" }
+        $s.head = $sha
+        $s.squashed = $sha
+        Save-State $s
+        $qRepo = Quote-PsSingle $Repo
+        $qWt = Quote-PsSingle $wt
+        $qMain = Quote-PsSingle $mainBranch
+        $qBranch = Quote-PsSingle $branch
+        $repoHead = @(Invoke-Git @('-C', $Repo, 'rev-parse', '--abbrev-ref', 'HEAD'))[0]
+        "SQUASHED $($sha.Substring(0, 7)) tree=$($tree.Substring(0, 7)) backup=$wip"
+        if ($repoHead -ne $mainBranch) {
+            "提示（仓库当前检出的是 $repoHead，不是主分支 $mainBranch，请先切到主分支再合并）：git -C $qRepo checkout $qMain"
+        }
+        "合并到主分支 $mainBranch（用户批准后）：git -C $qRepo merge --ff-only $sha"
+        "清理：git -C $qRepo worktree remove $qWt; git -C $qRepo branch -d $qBranch"
+    }
+    }
+} catch {
+    "ERROR $($_.Exception.Message)"
+    exit 2
+}
+exit 0
