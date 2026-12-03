@@ -158,5 +158,6 @@
   3. 环境变量 `OIL_DELEGATE_HC` 不是 `off`（未设置或为空值 `""` 时均等同默认 `auto`；传入其他非空值会报错退出）。
 - **如何关闭**：设置 `OIL_DELEGATE_HC=off` 即可关闭自动开显示终端，回到原来的静默收集输出模式。
 - **显示终端名**：默认按 `<agy|codex>-HHMMSS` 命名；若设置环境变量 `OIL_DELEGATE_HC_NAME`，去掉首尾空白并转小写后符合 1–27 位 `[a-z0-9_-]` 则作为显示终端名（重名重试追加 `-<run_id 末 4 位>`），否则按默认命名。
+- **显示内容**：`hc_display.py` 以 ANSI 彩色流式展示回复正文（agy 实时输出 `text_delta`）、不截断的工具调用起止与耗时/结果摘要（codex 命令展示退出码与前 5 行并尽力修复 UTF-8 误作 GBK 的乱码）、agy `update_steps` 勾选清单和 token 用量，且忽略 `NO_COLOR`；在 `--mode write` 下，改文件结束后另展示工作树内只读 `git diff HEAD` 摘要（超过 20 行折叠）。
 - **独立性与容错**：在 Herdr 中手动关掉该显示终端不会停止正在运行的子 Agent 任务；若 `hc` 未找到、启动失败或超时，`delegate.py` 仅在运行目录写入一行 `hc-display.log`，委托任务照常执行。
 - **父进程监控**：Windows 上 `hc_display.py` 通过启动时打开的进程句柄等待 `delegate.py` 退出（拿不到句柄时退回进程号轮询并设 `--timeout + 60s` 上限）；POSIX 在缺少 `pidfd_open` 的平台（如 macOS）采用进程号轮询（POSIX 实机验证不在 v1 范围）。
