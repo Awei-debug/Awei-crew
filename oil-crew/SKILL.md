@@ -40,6 +40,7 @@ metadata:
 | 命令报错、结论不是 RUN_OK | `references/tools.md` |
 | 批次验收、清理 | `references/workflow.md` 的「验收」和「git 安全网」 |
 | 换开发或审查 Agent | `references/agents.md` |
+| 用 Orca 派活 | `references/orca.md` |
 
 只读当前阶段需要的那一份。
 
