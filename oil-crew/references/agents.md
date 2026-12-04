@@ -21,6 +21,10 @@
 | 审查 | 只读；能给出文件行号和证据；结论只有两种；能续接会话做定向复审 |
 | 主控 | 能跑脚本和 git；上下文长；判断力强；忍得住不亲自动手。三个角色里最吃判断力 |
 
+## 互换开发和审查
+
+`task.ps1 run|dispatch` 加 `-Role dev|review`，再把 `oil-delegate\config.json` 的 `roles` 改成对应的执行器。读写模式、检查方式、是否要求结论行都跟着角色走，不跟执行器走。例：Campus Map Lab 用 Codex 开发、agy 审查。agy 不强制只读，所以审查后一定要看 `check -ReadOnly` 的结果。
+
 ## 接入新的开发或审查 Agent
 
 - **看 oil-delegate 是否支持它。**

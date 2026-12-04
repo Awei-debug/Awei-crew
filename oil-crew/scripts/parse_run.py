@@ -17,7 +17,7 @@ Prints details, then the verdict as the last line; the exit code is 0 only for R
   CHECK_BY_HAND   config/stderr/output could not be read, config has no pinned model, stderr has auth/quota/permission words,
                   a resumed run reports another session id, or a Codex review does not end with
                   PASS or NEEDS_CHANGES: coordinator decides by reading the files
-For Codex runs a review_verdict=PASS|NEEDS_CHANGES line comes from the last line of output.md.
+For read-mode (review) runs a review_verdict=PASS|NEEDS_CHANGES line comes from the last line of output.md.
 """
 import argparse
 import json
@@ -149,12 +149,13 @@ def main():
         lines = [ln.strip().strip("*`").strip() for ln in text.splitlines() if ln.strip()]
         if not lines:
             by_hand.append("output.md is empty")
-        elif a.runner == "codex":
+        elif a.mode == "read":
+            # 只读运行就是审查或挑刺，不论哪个执行器，最后一行都要是结论
             vm = VERDICT_LINE.fullmatch(lines[-1])
             if vm:
                 out.append(f"review_verdict={vm.group(1)}")
             else:
-                by_hand.append(f"the Codex output does not end with PASS or NEEDS_CHANGES: {lines[-1][:80]!r}")
+                by_hand.append(f"the review output does not end with PASS or NEEDS_CHANGES: {lines[-1][:80]!r}")
     except (KeyError, TypeError, OSError) as exc:
         by_hand.append(f"cannot read output.md: {exc}")
 

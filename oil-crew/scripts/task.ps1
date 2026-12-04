@@ -3,15 +3,16 @@
 #   start     从主分支建分支 agent/<任务号> 和工作树 wt\<任务号>，记下基线，把任务卡模板复制成 tasks\<任务号>\card.md
 #   prompt    -Template <模板名> -Name <名> [-Round <轮次>] [-Ids <问题编号>] [-Extra <补充说明>] [-Items <问题清单文件>]
 #             用技能里 templates\<模板名>.md 生成 tasks\<任务号>\prompts\<名>.md；RULES TASK WT BRANCH BASE HEAD PREV CARD 自动填
-#   run       -Runner agy|codex -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
-#             经 run-delegate.ps1 调用（agy 写，codex 只读），提示词默认是 prompts\<名>.md；
+#   run       -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
+#             经 run-delegate.ps1 调用（dev 写，review 只读；不给 -Role 时 agy=dev、codex=review），提示词默认是 prompts\<名>.md；
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
-#   dispatch  -Runner agy|codex -Name <名> [-PromptFile <文件>] [-Resume] [-Orca <命令>]
-#             用 Orca 派发（代替 run）：首次 worker-start，-Resume 对同一 Runner 上一次的 dispatch 用 send 续接；
-#             dispatch id 记进 state.json，回执存 logs\<名>.dispatch.json。派完结束本轮，等 Orca 唤醒
+#   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-Orca <命令>]
+#             用 Orca 派发（代替 run）：首次 worker-start（带上 oil-delegate\config.json 固定的模型和推理强度），
+#             -Resume 对同一 Runner 上一次的 dispatch 用 send 续接；
+#             dispatch id 和角色记进 state.json，回执存 logs\<名>.dispatch.json。派完结束本轮，等 Orca 唤醒
 #   collect   -Name <名> [-Orca <命令>]
 #             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段），
-#             读审查结论，再自动 check（codex 用 -ReadOnly）
+#             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色按任务卡范围 check
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
 #             按 crew.json 的 test_rules 查不许删测试（未配置则跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
@@ -26,6 +27,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Task,
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Name = '',
     [ValidateSet('agy', 'codex')][string]$Runner = 'agy',
+    [ValidateSet('', 'dev', 'review')][string]$Role = '',
     [string]$PromptFile = '',
     [switch]$Resume,
     [int]$GuardMinutes = 60,
@@ -78,6 +80,12 @@ function Invoke-Git([string[]]$GitArgs) {
 }
 
 function Need([string]$Value, [string]$What) { if (-not $Value) { throw "$Command 需要 $What" } }
+
+# 角色决定读写：dev 写、按任务卡范围检查；review 只读、读审查结论。没给 -Role 时沿用旧约定 agy=dev、codex=review。
+function Get-Role([string]$RunnerName, [string]$Explicit) {
+    if ($Explicit) { return $Explicit }
+    if ($RunnerName -eq 'codex') { 'review' } else { 'dev' }
+}
 
 function Get-PromptPath {
     $p = if ($PromptFile) { Resolve-Abs $PromptFile $origCwd } else { Join-Path $dir "prompts\$Name.md" }
@@ -351,7 +359,8 @@ try {
         $log = Join-Path $dir "logs\$Name.log"
         $exitFile = Join-Path $dir "logs\$Name.exit"
         if (Test-Path -LiteralPath $exitFile) { throw "$exitFile 已经存在：换一个 -Name" }
-        $mode = if ($Runner -eq 'codex') { 'read' } else { 'write' }
+        $role = Get-Role $Runner $Role
+        $mode = if ($role -eq 'review') { 'read' } else { 'write' }
         $session = ''
         if ($Resume) {
             $session = [string]$s.sessions[$Runner]
@@ -394,7 +403,7 @@ try {
         } else {
             $parsed
         }
-        $r = Invoke-Check -Label $Name -Mode $(if ($Runner -eq 'codex') { 'readonly' } else { 'scope' })
+        $r = Invoke-Check -Label $Name -Mode $(if ($role -eq 'review') { 'readonly' } else { 'scope' })
         $r.Lines
         if (-not ($runOk -and $r.Ok)) { exit 1 }
     }
@@ -416,6 +425,15 @@ try {
             $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
             $oArgs = @('orchestration', 'worker-start', '--environment', 'local', '--spec-file', $prompt,
                        '--worktree', "path:$($wt.Replace('\', '/'))", '--agent', $agent, '--task-title', $title, '--json')
+            # 模型和推理强度只固定在 oil-delegate\config.json，派发时显式传给 Orca，不依赖各 CLI 的全局默认
+            $pinFile = Join-Path $Root 'oil-delegate\config.json'
+            if (Test-Path -LiteralPath $pinFile) {
+                $pin = Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+                $pinModel = if ($pin.runner_models -is [hashtable]) { [string]$pin.runner_models[$agent] } else { '' }
+                $pinEffort = if ($pin.runner_efforts -is [hashtable]) { [string]$pin.runner_efforts[$agent] } else { '' }
+                if ($pinModel) { $oArgs += @('--model', $pinModel) }
+                if ($pinEffort) { $oArgs += @('--effort', $pinEffort) }
+            }
         }
         $reply = Invoke-Orca $oArgs
         Set-Content -LiteralPath $receiptFile -Value $reply.Text -Encoding utf8NoBOM
@@ -428,7 +446,7 @@ try {
         }
         $id = [string]$res.dispatchId
         $s.orca.last[$Runner] = $id
-        $s.orca.runs[$Name] = [ordered]@{ runner = $Runner; dispatch = $id; run = [string]$res.runId; started = (Get-Date).ToUniversalTime().ToString('o') }
+        $s.orca.runs[$Name] = [ordered]@{ runner = $Runner; role = (Get-Role $Runner $Role); dispatch = $id; run = [string]$res.runId; started = (Get-Date).ToUniversalTime().ToString('o') }
         Save-State $s
         "DISPATCHED $Name $Runner dispatch=$id run=$($res.runId)" + $(if ($prev) { " resumed_from=$prev" } else { '' })
         "下一步：结束本轮，等 Orca 唤醒后运行 collect -Name $Name"
@@ -440,6 +458,7 @@ try {
         if (-not $info) { throw "state.json 里没有 $Name 的 Orca dispatch：先 dispatch" }
         $id = [string]$info.dispatch
         $rnr = [string]$info.runner
+        $role = Get-Role $rnr $(if ($info.Contains('role')) { [string]$info.role } else { '' })
         $inbox = Invoke-Orca @('orchestration', 'inbox', '--run', [string]$info.run, '--limit', '500', '--full', '--json')
         if ($inbox.Code -ne 0 -or -not ($inbox.Json -is [hashtable] -and $inbox.Json.ok)) { throw "读不了 Orca 收件箱：$(Get-OrcaError $inbox)" }
         $mine = @($inbox.Json.result.messages | Where-Object { (Get-MessagePayload $_).dispatchId -eq $id } |
@@ -482,7 +501,7 @@ try {
         $ok = $true
         if ($outcome -and $outcome -ne 'succeeded') { $ok = $false; $notes.Add("WORKER_OUTCOME $outcome（看报告）") }
         $verdict = ''
-        if ($rnr -eq 'codex') {
+        if ($role -eq 'review') {
             $lastLine = @($report -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
             if ($lastLine -match '^\W*(PASS|NEEDS_CHANGES)\W*$') { $verdict = $Matches[1] }
             else { $ok = $false; $notes.Add('REVIEW_VERDICT_MISSING 报告最后一行不是 PASS 或 NEEDS_CHANGES') }
@@ -492,7 +511,7 @@ try {
         "$(if ($ok) { 'COLLECT_OK' } else { 'COLLECT_FAILED' }) $Name $rnr dispatch=$id outcome=$outcome$secs" + $(if ($verdict) { " review=$verdict" } else { '' })
         "  output: $reportPath"
         $notes
-        $r = Invoke-Check -Label $Name -Mode $(if ($rnr -eq 'codex') { 'readonly' } else { 'scope' })
+        $r = Invoke-Check -Label $Name -Mode $(if ($role -eq 'review') { 'readonly' } else { 'scope' })
         $r.Lines
         if (-not ($ok -and $r.Ok)) { exit 1 }
     }

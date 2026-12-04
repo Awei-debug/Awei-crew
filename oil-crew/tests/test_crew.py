@@ -734,6 +734,116 @@ class CrewTests(unittest.TestCase):
         state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
         self.assertNotIn("r2-review", state["orca"]["runs"])
 
+    def test_orca_swapped_roles_codex_dev_agy_review(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        tool_dir = base / "crew"
+        orca_dir = base / "orca"
+        orca_dir.mkdir()
+        env = _clean_env(home, extra={"FAKE_ORCA_DIR": str(orca_dir)})
+        self.init_git_repo(repo, env=env)
+        fake_orca = base / "fake-orca.ps1"
+        _write_lf(fake_orca, FAKE_ORCA_PS1)
+        self.assertEqual(_run_pwsh(INIT_PS1, ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable], base, env).returncode, 0)
+        cfg_path = tool_dir / "oil-delegate" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["runner_models"]["antigravity"] = "gemini-4-neon-xhigh"
+        _write_lf(cfg_path, json.dumps(cfg, indent=2))
+
+        def task(*args: str) -> subprocess.CompletedProcess[str]:
+            return _run_pwsh(TASK_PS1, [*args, "-Task", "T01", "-Root", str(tool_dir), "-Orca", str(fake_orca)], base, env)
+
+        def calls() -> list[str]:
+            return (orca_dir / "calls.log").read_text(encoding="utf-8-sig").splitlines()
+
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        task_dir = tool_dir / "tasks" / "T01"
+        card = task_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        self.assertEqual(task("prompt", "-Template", "agy-dev", "-Name", "r1-dev").returncode, 0)
+
+        # codex 当开发：派发带上固定的模型和推理强度，按任务卡范围检查（不是只读检查）
+        r = task("dispatch", "-Runner", "codex", "-Role", "dev", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--agent codex", calls()[-1])
+        self.assertIn("--model gpt-6.2-sol --effort xhigh", calls()[-1])
+        state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["orca"]["runs"]["r1-dev"]["role"], "dev")
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 1\n")
+        transcript = {"ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+            {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "改了 src/app.py，快测通过"}]},
+        ]}}}
+        _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 done", "摘要")])
+        r = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("COLLECT_OK r1-dev codex", r.stdout)
+        self.assertNotIn("review=", r.stdout)
+        self.assertNotIn("REVIEW_VERDICT_MISSING", r.stdout)
+        self.assertIn("CHECK_OK r1-dev", r.stdout)
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
+        # agy 当审查：只带模型（配置里没有 agy 的推理强度），读 worker_done 正文最后一行的结论，只读检查
+        self.assertEqual(task("prompt", "-Template", "codex-review", "-Name", "r1-review").returncode, 0)
+        r = task("dispatch", "-Runner", "agy", "-Role", "review", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--agent antigravity", calls()[-1])
+        self.assertIn("--model gemini-4-neon-xhigh", calls()[-1])
+        self.assertNotIn("--effort", calls()[-1])
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 审查", "**F1 · P2** 小问题\n\nPASS")])
+        r = task("collect", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("COLLECT_OK r1-review agy", r.stdout)
+        self.assertIn("review=PASS", r.stdout)
+        self.assertIn("CHECK_OK r1-review", r.stdout)
+
+        # 审查员 agy 改了文件：只读检查不过
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        r = task("collect", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("CHANGED src/app.py", r.stdout)
+
+    def test_parse_run_reads_verdict_by_mode_not_runner(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        home.mkdir()
+        env = _clean_env(home)
+        cfg_path = base / "config.json"
+        _write_lf(cfg_path, json.dumps({"runner_models": {"antigravity": "gemini-4-neon-xhigh", "codex": "gpt-6.2-sol"},
+                                        "runner_efforts": {"codex": "xhigh"}}))
+        stderr_p = base / "stderr.log"
+        output_p = base / "output.md"
+        result_p = base / "result.json"
+        log_p = base / "run.log"
+        exit_p = base / "run.exit"
+        _write_lf(stderr_p, "")
+        _write_lf(log_p, json.dumps({"result_path": str(result_p)}) + "\n")
+        _write_lf(exit_p, "exit=0 seconds=3\n")
+
+        def parse(runner: str, mode: str, model: str, effort: str | None, output: str) -> list[str]:
+            _write_lf(output_p, output)
+            result_runner = {"agy": "antigravity"}.get(runner, runner)
+            _write_lf(result_p, json.dumps({"status": "completed", "exit_code": 0, "error": None, "runner": result_runner,
+                                            "mode": mode, "session_id": "s1", "model": model, "effort": effort,
+                                            "output_path": str(output_p), "stderr_path": str(stderr_p)}))
+            r = _run([sys.executable, "-I", "-X", "utf8", str(PARSE_RUN_PY), "--log", str(log_p), "--exit-file", str(exit_p),
+                      "--runner", runner, "--mode", mode, "--config", str(cfg_path)], cwd=base, env=env)
+            return r.stdout.strip().splitlines()
+
+        # agy 只读（审查）：最后一行是结论
+        out = parse("agy", "read", "gemini-4-neon-xhigh", None, "看完了\nNEEDS_CHANGES\n")
+        self.assertEqual(out[-1], "RUN_OK", out)
+        self.assertIn("review_verdict=NEEDS_CHANGES", out)
+        # agy 只读但没有结论行：要人看
+        out = parse("agy", "read", "gemini-4-neon-xhigh", None, "看完了\n")
+        self.assertEqual(out[-1], "CHECK_BY_HAND")
+        # codex 写（开发）：不要求结论行
+        out = parse("codex", "write", "gpt-6.2-sol", "xhigh", "改完了，快测通过\n")
+        self.assertEqual(out[-1], "RUN_OK")
+        self.assertFalse(any(x.startswith("review_verdict=") for x in out))
+
     def test_default_root_cwd_repo_override_and_custom_main_branch(self):
         base = self.make_temp_dir()
         home = base / "home"

@@ -11,8 +11,10 @@
 | `start` | 从配置的主分支建分支 `agent/<任务号>` 和工作树 `wt\<任务号>`，记下基线，把任务卡模板复制成 `card.md` |
 | `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符 |
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里同一执行器的会话；跑完自动 `check` |
-| `dispatch` | 用 Orca 派发，代替 `run`：首次 `worker-start`，`-Resume` 对同一执行器上一次的 dispatch 用 `send` 续接；dispatch id 记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
-| `collect` | Orca 送来 `worker_done` 后运行：报告原文存进 `logs\<名>.md`，读审查结论，自动 `check`（审查用只读）；还没交回时打印 `COLLECT_PENDING` |
+| `dispatch` | 用 Orca 派发，代替 `run`：首次 `worker-start`（带上 `oil-delegate\config.json` 固定的 `--model`、`--effort`），`-Resume` 对同一执行器上一次的 dispatch 用 `send` 续接；dispatch id 和角色记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
+| `collect` | Orca 送来 `worker_done` 后运行：报告原文存进 `logs\<名>.md`；审查角色读结论、用只读模式 `check`，开发角色按任务卡范围 `check`；还没交回时打印 `COLLECT_PENDING` |
+
+- **角色：** `run`、`dispatch` 可加 `-Role dev|review`。dev 写、按任务卡范围检查；review 只读、要求最后一行是结论。不加时沿用 agy=dev、codex=review。同一任务里一个执行器只担一个角色，因为会话按执行器续接。
 | `check` | 检查本轮的改动，见下 |
 | `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，只查主分支、HEAD 和分支 |

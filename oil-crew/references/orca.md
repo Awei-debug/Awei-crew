@@ -25,13 +25,13 @@
 
 `run` 一条命令做完的事，在 Orca 下拆成两条，中间隔着一次唤醒：
 
-1. **派发：** `task.ps1 dispatch -Runner agy|codex -Name <名>`。它先查 HEAD 在最近的快照上、工作树没有未提交的改动，再调 `ORCA orchestration worker-start`（开发用 agent `antigravity`，审查用 `codex`），dispatch id 记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里 Orca 的提示处理。
+1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。它先查 HEAD 在最近的快照上、工作树没有未提交的改动，再调 `ORCA orchestration worker-start`（agy 用 agent `antigravity`，codex 用 `codex`；角色默认 agy=dev、codex=review，`-Role` 可互换），并把 `oil-delegate\config.json` 固定的模型和推理强度作为 `--model`、`--effort` 传给 Orca。dispatch id 和角色记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里 Orca 的提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。
 3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`，开发取 `worker_done` 正文，审查取 transcript 里最后一段 assistant 文本（codex 的 `worker_done` 只是摘要）；审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 
-两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.EXE`，以交互界面启动，带 `--dangerously-skip-permissions`，没有 transcript；codex 以 structured 模式启动 npm 版的 `codex app-server`，模型和推理强度按用户自己的 codex 配置。
+两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.EXE`，以交互界面启动，带 `--dangerously-skip-permissions`，没有 transcript；codex 以 structured 模式启动 npm 版的 `codex app-server`。T08 试跑时模型和推理强度按用户自己的 CLI 配置；2026-12-04 起 `dispatch` 显式传 `--model`、`--effort`，Orca 是否照用【待核验：首次派发后看 worker 的启动参数或界面上的模型名】。
 
 ## 续接
 
