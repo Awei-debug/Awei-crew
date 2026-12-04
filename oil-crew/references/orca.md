@@ -36,7 +36,7 @@
 ## 续接
 
 - 返修、复审加 `-Resume`：`dispatch` 对同一执行器上一次的 dispatch 用 `ORCA orchestration send`，相当于 `run -Resume`。
-- 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，transcript 里能看到上一轮。
+- 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，transcript 里能看到上一轮。终端已被 Orca 释放（worker 退出）后也一样：2026-12-04 Campus Map Lab B0-1 返修时，codex 没有新建会话文件，返修提示词追加进第一轮的 `~\.codex\sessions\...\rollout-*.jsonl`。
 - 首审开新的 codex worker（不加 `-Resume`），不复用开发的。
 
 ## 只读审查
