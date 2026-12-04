@@ -37,11 +37,13 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 | 审查 | `prompt -Template codex-review -Name r1-review`，再 `run -Runner codex -Name r1-review` | 首审开新会话，不带 `-Resume` |
 | 分诊 | 写 `fix-r1-items.md` | 按 `triage.md` 处理，不修的理由写进报告 |
 | 返修 | `prompt -Template agy-fix -Name r2-fix -Round 2 -Items fix-r1-items.md`，再 `run -Runner agy -Name r2-fix -Resume`、`test`、`snapshot` | |
-| 复审 | `prompt -Template codex-rereview -Name r2-rereview -Round 2 -Ids F1,F3 -Extra "<分诊说明>"`，再 `run -Runner codex -Name r2-rereview -Resume` | 启动前核对提示词里真的带上了分诊说明 |
+| 复审 | `prompt -Template codex-rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`，再 `run -Runner codex -Name r2-rereview -Resume` | 启动前核对提示词里真的带上了分诊说明 |
 | 门禁 | 项目配置了合并前门禁才跑 | |
 | 收尾 | 改 `AGENTS.md`，再 `snapshot -Name agents-md -Force` | |
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | 有批次授权就直接合并，没有就先问用户 |
 | 报告 | 按 `report.md` 模板，每轮一行 | |
+
+用 Orca 派活时，表里每个 `run` 换成 `dispatch`，等 Orca 唤醒后再 `collect`，见 `orca.md`。
 
 **会话：**
 - 不同里程碑开新会话；同一里程碑内每张卡的首审开新会话。

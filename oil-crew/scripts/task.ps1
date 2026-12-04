@@ -6,6 +6,12 @@
 #   run       -Runner agy|codex -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
 #             经 run-delegate.ps1 调用（agy 写，codex 只读），提示词默认是 prompts\<名>.md；
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
+#   dispatch  -Runner agy|codex -Name <名> [-PromptFile <文件>] [-Resume] [-Orca <命令>]
+#             用 Orca 派发（代替 run）：首次 worker-start，-Resume 对同一 Runner 上一次的 dispatch 用 send 续接；
+#             dispatch id 记进 state.json，回执存 logs\<名>.dispatch.json。派完结束本轮，等 Orca 唤醒
+#   collect   -Name <名> [-Orca <命令>]
+#             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段），
+#             读审查结论，再自动 check（codex 用 -ReadOnly）
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
 #             按 crew.json 的 test_rules 查不许删测试（未配置则跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
@@ -16,7 +22,7 @@
 # 每个命令只打印结论，细节在 tasks\<任务号>\logs\ 和 checks\。退出码：0 通过；1 检查、运行或测试没过；2 用法或环境错误。
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('start', 'prompt', 'run', 'check', 'test', 'snapshot', 'squash')][string]$Command,
+    [ValidateSet('start', 'prompt', 'run', 'dispatch', 'collect', 'check', 'test', 'snapshot', 'squash')][string]$Command,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Task,
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Name = '',
     [ValidateSet('agy', 'codex')][string]$Runner = 'agy',
@@ -35,7 +41,8 @@ param(
     [string]$Repo = '',
     [string]$Root = (Get-Location).Path,
     [string]$Delegate = (Join-Path $PSScriptRoot 'run-delegate.ps1'),
-    [string]$Build = ''
+    [string]$Build = '',
+    [string]$Orca = $(if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } else { 'orca' })
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false   # git 等外部命令的退出码由下面自己判断
@@ -71,6 +78,43 @@ function Invoke-Git([string[]]$GitArgs) {
 }
 
 function Need([string]$Value, [string]$What) { if (-not $Value) { throw "$Command 需要 $What" } }
+
+function Get-PromptPath {
+    $p = if ($PromptFile) { Resolve-Abs $PromptFile $origCwd } else { Join-Path $dir "prompts\$Name.md" }
+    if (-not (Test-Path -LiteralPath $p)) { throw "没有提示词文件 $p" }
+    $p
+}
+
+function Assert-ReadyToRun($State) {
+    # 派活前：HEAD 在最近的快照上，工作树没有未提交的改动
+    $head = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
+    if ($head -ne $State.head) { throw "HEAD 是 $head，不在最近的快照 $($State.head) 上" }
+    if (@(Invoke-Git @('-C', $wt, 'status', '--porcelain')).Count) { throw '工作树有没提交的改动：先 snapshot' }
+}
+
+function Invoke-Orca([string[]]$OrcaArgs) {
+    # 返回退出码、原文和解析后的 JSON（解析不了时 Json 为 $null）
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = 0
+    $out = & $Orca @OrcaArgs 2>$null
+    $code = $LASTEXITCODE
+    $text = (@($out) | ForEach-Object { "$_" }) -join "`n"
+    $obj = $null
+    try { $obj = $text | ConvertFrom-Json -AsHashtable } catch { }
+    [pscustomobject]@{ Code = $code; Text = $text; Json = $obj }
+}
+
+function Get-OrcaError($Reply) {
+    if ($Reply.Json -is [hashtable] -and $Reply.Json.error) { "$($Reply.Json.error.code): $($Reply.Json.error.message)" }
+    else { "退出码 $($Reply.Code)：$($Reply.Text)" }
+}
+
+function Get-MessagePayload($Message) {
+    # inbox --full 里 payload 是 JSON 字符串，简略视图里是对象
+    $p = $Message.payload
+    if ($p -is [string]) { try { $p = $p | ConvertFrom-Json -AsHashtable } catch { $p = $null } }
+    if ($p -is [hashtable]) { $p } else { @{} }
+}
 
 function Read-State {
     if (-not (Test-Path -LiteralPath $stateFile)) { throw "没有 ${stateFile}：先运行 start" }
@@ -302,11 +346,8 @@ try {
         Need $Name '-Name'
         if (-not $py) { throw "$crewFile 缺少 python 字段" }
         $s = Read-State
-        $prompt = if ($PromptFile) { Resolve-Abs $PromptFile $origCwd } else { Join-Path $dir "prompts\$Name.md" }
-        if (-not (Test-Path -LiteralPath $prompt)) { throw "没有提示词文件 $prompt" }
-        $head = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
-        if ($head -ne $s.head) { throw "HEAD 是 $head，不在最近的快照 $($s.head) 上" }
-        if (@(Invoke-Git @('-C', $wt, 'status', '--porcelain')).Count) { throw '工作树有没提交的改动：先 snapshot' }
+        $prompt = Get-PromptPath
+        Assert-ReadyToRun $s
         $log = Join-Path $dir "logs\$Name.log"
         $exitFile = Join-Path $dir "logs\$Name.exit"
         if (Test-Path -LiteralPath $exitFile) { throw "$exitFile 已经存在：换一个 -Name" }
@@ -356,6 +397,104 @@ try {
         $r = Invoke-Check -Label $Name -Mode $(if ($Runner -eq 'codex') { 'readonly' } else { 'scope' })
         $r.Lines
         if (-not ($runOk -and $r.Ok)) { exit 1 }
+    }
+    'dispatch' {
+        Need $Name '-Name'
+        $s = Read-State
+        $prompt = Get-PromptPath
+        Assert-ReadyToRun $s
+        $receiptFile = Join-Path $dir "logs\$Name.dispatch.json"
+        if (Test-Path -LiteralPath $receiptFile) { throw "$receiptFile 已经存在：换一个 -Name" }
+        if (-not $s.Contains('orca')) { $s.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} } }
+        $title = "$Task-$Name"
+        $prev = ''
+        if ($Resume) {
+            $prev = [string]$s.orca.last[$Runner]
+            if (-not $prev) { throw "state.json 里没有 $Runner 的 Orca dispatch，不能 -Resume" }
+            $oArgs = @('orchestration', 'send', '--to', "dispatch:$prev", '--subject', $title, '--body-file', $prompt, '--json')
+        } else {
+            $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
+            $oArgs = @('orchestration', 'worker-start', '--environment', 'local', '--spec-file', $prompt,
+                       '--worktree', "path:$($wt.Replace('\', '/'))", '--agent', $agent, '--task-title', $title, '--json')
+        }
+        $reply = Invoke-Orca $oArgs
+        Set-Content -LiteralPath $receiptFile -Value $reply.Text -Encoding utf8NoBOM
+        $res = if ($reply.Json -is [hashtable] -and $reply.Json.ok) { $reply.Json.result } else { $null }
+        if ($reply.Code -ne 0 -or $null -eq $res -or -not $res.dispatchId) {
+            $err = Get-OrcaError $reply
+            "DISPATCH_FAILED $Name $Runner $err（回执 $receiptFile；不要自动重试，按 Orca 的提示处理）"
+            if ($err -match 'selector_not_found') { '提示：仓库要先在 Orca 登记并显示外部工作树，见 references/orca.md「前提」' }
+            exit 1
+        }
+        $id = [string]$res.dispatchId
+        $s.orca.last[$Runner] = $id
+        $s.orca.runs[$Name] = [ordered]@{ runner = $Runner; dispatch = $id; run = [string]$res.runId; started = (Get-Date).ToUniversalTime().ToString('o') }
+        Save-State $s
+        "DISPATCHED $Name $Runner dispatch=$id run=$($res.runId)" + $(if ($prev) { " resumed_from=$prev" } else { '' })
+        "下一步：结束本轮，等 Orca 唤醒后运行 collect -Name $Name"
+    }
+    'collect' {
+        Need $Name '-Name'
+        $s = Read-State
+        $info = if ($s.Contains('orca') -and $s.orca.runs.Contains($Name)) { $s.orca.runs[$Name] } else { $null }
+        if (-not $info) { throw "state.json 里没有 $Name 的 Orca dispatch：先 dispatch" }
+        $id = [string]$info.dispatch
+        $rnr = [string]$info.runner
+        $inbox = Invoke-Orca @('orchestration', 'inbox', '--run', [string]$info.run, '--limit', '500', '--full', '--json')
+        if ($inbox.Code -ne 0 -or -not ($inbox.Json -is [hashtable] -and $inbox.Json.ok)) { throw "读不了 Orca 收件箱：$(Get-OrcaError $inbox)" }
+        $mine = @($inbox.Json.result.messages | Where-Object { (Get-MessagePayload $_).dispatchId -eq $id } |
+                  Sort-Object { [long]$_.sequence })
+        $done = @($mine | Where-Object { $_.type -eq 'worker_done' }) | Select-Object -Last 1
+        if (-not $done) {
+            $other = @($mine | ForEach-Object { $_.type } | Sort-Object -Unique)
+            "COLLECT_PENDING $Name dispatch=$id 还没有 worker_done" + $(if ($other.Count) { "；收到 $($other -join ', ')（escalation 按 references/orca.md 处理）" } else { '' })
+            exit 1
+        }
+        $payload = Get-MessagePayload $done
+        $outcome = [string]$payload.outcome
+        $notes = [System.Collections.Generic.List[string]]::new()
+        $report = ''
+        if ($rnr -eq 'codex') {
+            # codex 的 worker_done 只是摘要，完整报告是 transcript 里最后一段 assistant 文本
+            $msgs = [System.Collections.Generic.List[object]]::new()
+            $cursor = ''
+            for ($i = 0; $i -lt 50; $i++) {
+                $rArgs = @('orchestration', 'worker-read', '--dispatch', $id, '--source', 'transcript', '--limit', '200', '--json')
+                if ($cursor) { $rArgs += @('--cursor', $cursor) }
+                $wr = Invoke-Orca $rArgs
+                if ($wr.Code -ne 0 -or -not ($wr.Json -is [hashtable] -and $wr.Json.ok)) { throw "读不了 transcript：$(Get-OrcaError $wr)" }
+                $tr = $wr.Json.result.transcript
+                $page = @($tr.messages | Where-Object { $_ })
+                foreach ($m in $page) { $msgs.Add($m) }
+                $cursor = [string]$tr.nextCursor
+                if (-not $cursor -or $page.Count -eq 0) { break }
+            }
+            $texts = foreach ($m in ($msgs | Where-Object { $_.role -eq 'assistant' } | Sort-Object { [double]$_.timestamp })) {
+                foreach ($b in @($m.blocks)) { if ($b.type -eq 'text' -and $b.text) { $b.text } }
+            }
+            $report = @($texts) | Select-Object -Last 1
+            if (-not $report) { $report = [string]$done.body; $notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的摘要') }
+        } else {
+            $report = "Subject: $($done.subject)`n`n$($done.body)"
+        }
+        $reportPath = Join-Path $dir "logs\$Name.md"
+        Set-Content -LiteralPath $reportPath -Value $report -Encoding utf8NoBOM
+        $ok = $true
+        if ($outcome -and $outcome -ne 'succeeded') { $ok = $false; $notes.Add("WORKER_OUTCOME $outcome（看报告）") }
+        $verdict = ''
+        if ($rnr -eq 'codex') {
+            $lastLine = @($report -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
+            if ($lastLine -match '^\W*(PASS|NEEDS_CHANGES)\W*$') { $verdict = $Matches[1] }
+            else { $ok = $false; $notes.Add('REVIEW_VERDICT_MISSING 报告最后一行不是 PASS 或 NEEDS_CHANGES') }
+        }
+        $secs = ''
+        try { $secs = ' ' + [int](([datetime]$done.created_at).ToUniversalTime() - ([datetime]$info.started).ToUniversalTime()).TotalSeconds + 's' } catch { }
+        "$(if ($ok) { 'COLLECT_OK' } else { 'COLLECT_FAILED' }) $Name $rnr dispatch=$id outcome=$outcome$secs" + $(if ($verdict) { " review=$verdict" } else { '' })
+        "  output: $reportPath"
+        $notes
+        $r = Invoke-Check -Label $Name -Mode $(if ($rnr -eq 'codex') { 'readonly' } else { 'scope' })
+        $r.Lines
+        if (-not ($ok -and $r.Ok)) { exit 1 }
     }
     'check' {
         Need $Name '-Name'

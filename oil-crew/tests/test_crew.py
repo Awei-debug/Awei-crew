@@ -173,6 +173,49 @@ $resObj = [ordered]@{
 """
 
 
+FAKE_ORCA_PS1 = r"""$ErrorActionPreference = 'Stop'
+$all = @($args)
+$dir = $env:FAKE_ORCA_DIR
+Add-Content -LiteralPath (Join-Path $dir 'calls.log') -Value ($all -join ' ') -Encoding utf8
+function Get-Arg([string]$Flag) { $i = [Array]::IndexOf($all, $Flag); if ($i -ge 0) { $all[$i + 1] } else { '' } }
+switch ($all[1]) {
+    'worker-start' {
+        if ($env:FAKE_ORCA_FAIL) {
+            '{"ok":false,"error":{"code":"selector_not_found","message":"No workspace matches"}}'
+            exit 1
+        }
+        @{ ok = $true; result = @{ dispatchId = "ctx_$(Get-Arg '--agent')"; runId = 'run_1'; state = 'ready' } } | ConvertTo-Json -Compress
+    }
+    'send' {
+        $to = (Get-Arg '--to').Substring(9)
+        @{ ok = $true; result = @{ delivery = 'follow_up'; followUpOf = $to; dispatchId = "${to}_f"; runId = 'run_1' } } | ConvertTo-Json -Compress
+    }
+    'inbox' {
+        $f = Join-Path $dir 'inbox.json'
+        if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Raw -Encoding utf8 } else { '{"ok":true,"result":{"messages":[]}}' }
+    }
+    'worker-read' { Get-Content -LiteralPath (Join-Path $dir 'transcript.json') -Raw -Encoding utf8 }
+    default { exit 3 }
+}
+"""
+
+
+def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]]) -> None:
+    # (type, dispatchId, subject, body)；--full 视图里 payload 是 JSON 字符串
+    rows = [
+        {
+            "type": t,
+            "subject": subj,
+            "body": body,
+            "sequence": i + 1,
+            "created_at": "2099-01-01T00:00:00Z",
+            "payload": json.dumps({"dispatchId": d, "outcome": "succeeded"}),
+        }
+        for i, (t, d, subj, body) in enumerate(messages)
+    ]
+    _write_lf(orca_dir / "inbox.json", json.dumps({"ok": True, "result": {"messages": rows}}, ensure_ascii=False))
+
+
 class CrewTests(unittest.TestCase):
     def make_temp_dir(self) -> Path:
         d = Path(tempfile.mkdtemp(prefix="oil_crew_test_"))
@@ -578,6 +621,118 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(_git(wt, ["rev-parse", "HEAD^{tree}"], env), pre_tree)
         _git(repo, ["merge", "--ff-only", squashed_sha], env)
         self.assertEqual(_git(repo, ["rev-parse", "refs/heads/master"], env), squashed_sha)
+
+    def test_orca_dispatch_and_collect(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        tool_dir = base / "crew"
+        orca_dir = base / "orca"
+        orca_dir.mkdir()
+        env = _clean_env(home, extra={"FAKE_ORCA_DIR": str(orca_dir)})
+        self.init_git_repo(repo, env=env)
+        fake_orca = base / "fake-orca.ps1"
+        _write_lf(fake_orca, FAKE_ORCA_PS1)
+        self.assertEqual(_run_pwsh(INIT_PS1, ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable], base, env).returncode, 0)
+
+        def task(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            return _run_pwsh(TASK_PS1, [*args, "-Task", "T01", "-Root", str(tool_dir), "-Orca", str(fake_orca)], base, dict(env, **(extra_env or {})))
+
+        def calls() -> list[str]:
+            return (orca_dir / "calls.log").read_text(encoding="utf-8-sig").splitlines()
+
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        task_dir = tool_dir / "tasks" / "T01"
+        card = task_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        self.assertEqual(task("prompt", "-Template", "agy-dev", "-Name", "r1-dev").returncode, 0)
+
+        # 首次派开发：worker-start，工作树路径写正斜杠，dispatch id 记进 state.json
+        r = task("dispatch", "-Runner", "agy", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("DISPATCHED r1-dev agy dispatch=ctx_antigravity run=run_1", r.stdout)
+        call = calls()[-1]
+        self.assertIn("worker-start --environment local --spec-file", call)
+        self.assertIn(str(task_dir / "prompts" / "r1-dev.md"), call)
+        self.assertIn("--worktree path:" + str(wt).replace("\\", "/"), call)
+        self.assertIn("--agent antigravity --task-title T01-r1-dev", call)
+        state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["orca"]["last"]["agy"], "ctx_antigravity")
+        self.assertTrue((task_dir / "logs" / "r1-dev.dispatch.json").exists())
+
+        # 同名不能再派
+        r = task("dispatch", "-Runner", "agy", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+        # 还没有 worker_done
+        r = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("COLLECT_PENDING r1-dev", r.stdout)
+
+        # 开发交回：报告取 worker_done 正文，自动按任务卡范围检查
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 1\n")
+        _write_inbox(orca_dir, [("worker_done", "ctx_other", "x", "别人的"), ("worker_done", "ctx_antigravity", "T01 done", "改了 src/app.py，快测 1/1")])
+        r = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("COLLECT_OK r1-dev agy dispatch=ctx_antigravity outcome=succeeded", r.stdout)
+        self.assertIn("CHECK_OK r1-dev", r.stdout)
+        report = (task_dir / "logs" / "r1-dev.md").read_text(encoding="utf-8")
+        self.assertIn("Subject: T01 done", report)
+        self.assertIn("改了 src/app.py，快测 1/1", report)
+        self.assertNotIn("别人的", report)
+
+        # 有未提交的改动时不派
+        r = task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(task_dir / "prompts" / "r1-dev.md"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("先 snapshot", r.stdout)
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
+        # 审查：报告取 transcript 里时间最晚的 assistant 文本，读结论行，只读检查
+        self.assertEqual(task("prompt", "-Template", "codex-review", "-Name", "r1-review").returncode, 0)
+        r = task("dispatch", "-Runner", "codex", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--agent codex", calls()[-1])
+        transcript = {
+            "ok": True,
+            "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": 3, "blocks": [{"type": "text", "text": "**F1 · P1** 问题\n\nNEEDS_CHANGES"}]},
+                {"role": "user", "timestamp": 1, "blocks": [{"type": "text", "text": "审查"}]},
+                {"role": "assistant", "timestamp": 2, "blocks": [{"type": "tool_use"}, {"type": "text", "text": "先看 diff"}]},
+            ]}},
+        }
+        _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 审查", "摘要")])
+        r = task("collect", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("review=NEEDS_CHANGES", r.stdout)
+        self.assertIn("CHECK_OK r1-review", r.stdout)
+        self.assertEqual((task_dir / "logs" / "r1-review.md").read_text(encoding="utf-8").strip(), "**F1 · P1** 问题\n\nNEEDS_CHANGES")
+
+        # 审查员改了文件：只读检查不过
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        r = task("collect", "-Name", "r1-review")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("CHANGED src/app.py", r.stdout)
+        _git(wt, ["checkout", "--", "src/app.py"], env)
+
+        # 返修续接：对上一次 agy 的 dispatch 用 send，记下新的 dispatch id
+        r = task("dispatch", "-Runner", "agy", "-Name", "r2-fix", "-Resume", "-PromptFile", str(task_dir / "prompts" / "r1-dev.md"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("dispatch=ctx_antigravity_f", r.stdout)
+        self.assertIn("resumed_from=ctx_antigravity", r.stdout)
+        self.assertIn("send --to dispatch:ctx_antigravity --subject T01-r2-fix --body-file", calls()[-1])
+        state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["orca"]["last"]["agy"], "ctx_antigravity_f")
+        self.assertEqual(state["orca"]["runs"]["r2-fix"]["dispatch"], "ctx_antigravity_f")
+
+        # 派发失败：打印 Orca 的错误和登记提示，不记 dispatch
+        r = task("dispatch", "-Runner", "codex", "-Name", "r2-review", "-PromptFile", str(task_dir / "prompts" / "r1-review.md"), extra_env={"FAKE_ORCA_FAIL": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("DISPATCH_FAILED r2-review codex selector_not_found", r.stdout)
+        self.assertIn("references/orca.md", r.stdout)
+        state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn("r2-review", state["orca"]["runs"])
 
     def test_default_root_cwd_repo_override_and_custom_main_branch(self):
         base = self.make_temp_dir()
