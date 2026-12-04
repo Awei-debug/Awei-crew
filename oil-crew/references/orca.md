@@ -31,7 +31,7 @@
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 
-两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.EXE`，以交互界面启动，带 `--dangerously-skip-permissions`，没有 transcript；codex 以 structured 模式启动 npm 版的 `codex app-server`。T08 试跑时模型和推理强度按用户自己的 CLI 配置；2026-12-04 起 `dispatch` 显式传 `--model`、`--effort`，Orca 是否照用【待核验：首次派发后看 worker 的启动参数或界面上的模型名】。
+两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.EXE`，以交互界面启动，带 `--dangerously-skip-permissions`，没有 transcript；codex 以 structured 模式启动 npm 版的 `codex app-server`。T08 试跑时模型和推理强度按用户自己的 CLI 配置；2026-12-04 起 `dispatch` 显式传 `--model`、`--effort`，Orca 照用（2026-12-04 核对：agy 进程命令行带 `--model gemini-4-neon-xhigh`，不是默认的 Hydrogen；codex 会话日志记的是配置里的模型和强度）。
 
 ## 续接
 
