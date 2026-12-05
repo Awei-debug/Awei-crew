@@ -6,9 +6,9 @@
 #   run       -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
 #             经 run-delegate.ps1 调用（dev 写，review 只读；不给 -Role 时 agy=dev、codex=review），提示词默认是 prompts\<名>.md；
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
-#   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-Orca <命令>]
+#   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-ResumeFrom <任务号>] [-Orca <命令>]
 #             用 Orca 派发（代替 run）：首次 worker-start（带上 oil-delegate\config.json 固定的模型和推理强度），
-#             -Resume 对同一 Runner 上一次的 dispatch 用 send 续接；
+#             -Resume 对同一 Runner 上一次的 dispatch 用 send 续接；-ResumeFrom 改从另一张卡的 state.json 取（同一里程碑的开发会话）；
 #             dispatch id 和角色记进 state.json，回执存 logs\<名>.dispatch.json。派完结束本轮，等 Orca 唤醒
 #   collect   -Name <名> [-Orca <命令>]
 #             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段），
@@ -30,6 +30,7 @@ param(
     [ValidateSet('', 'dev', 'review')][string]$Role = '',
     [string]$PromptFile = '',
     [switch]$Resume,
+    [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$ResumeFrom = '',
     [int]$GuardMinutes = 60,
     [switch]$ReadOnly,
     [string]$Template = '',
@@ -322,6 +323,7 @@ try {
         $tplPath = Join-Path $templates "$Template.md"
         if (-not (Test-Path -LiteralPath $tplPath)) { throw "没有模板 $tplPath" }
         $text = Get-Content -LiteralPath $tplPath -Raw -Encoding utf8
+        if ($Extra -and -not $text.Contains('{{EXTRA}}')) { throw "模板 $Template 没有 {{EXTRA}} 占位，-Extra 会被丢掉" }
         $snaps = @($s.snapshots)
         $values = [ordered]@{
             RULES = $rules
@@ -417,9 +419,17 @@ try {
         if (-not $s.Contains('orca')) { $s.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} } }
         $title = "$Task-$Name"
         $prev = ''
-        if ($Resume) {
-            $prev = [string]$s.orca.last[$Runner]
-            if (-not $prev) { throw "state.json 里没有 $Runner 的 Orca dispatch，不能 -Resume" }
+        if ($Resume -or $ResumeFrom) {
+            $src = $s
+            if ($ResumeFrom) {
+                # 同一里程碑的后续卡续接上一张卡的开发会话
+                $srcFile = Join-Path $Root "tasks\$ResumeFrom\state.json"
+                if (-not (Test-Path -LiteralPath $srcFile)) { throw "没有 $srcFile，不能 -ResumeFrom $ResumeFrom" }
+                $src = Get-Content -LiteralPath $srcFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+            }
+            $prev = if ($src.Contains('orca')) { [string]$src.orca.last[$Runner] } else { '' }
+            $from = if ($ResumeFrom) { "$ResumeFrom 的 " } else { '' }
+            if (-not $prev) { throw "${from}state.json 里没有 $Runner 的 Orca dispatch，不能续接" }
             $oArgs = @('orchestration', 'send', '--to', "dispatch:$prev", '--subject', $title, '--body-file', $prompt, '--json')
         } else {
             $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
