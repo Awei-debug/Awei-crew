@@ -18,7 +18,7 @@
 ## 和 Orca 指南不同的约定（以这里为准）
 
 - **工作树由 `task.ps1 start` 建。** `dispatch` 用 `--worktree path:<工作树>` 指过去，不用 `new-child`、`new-top-level`。
-- **一张接一张做卡。** 不用 `run-create`、`task-create`、`--deps`；下一步由主控读完结果再派。Orca 的 completed 只说明跑完了，不代表通过。
+- **一张接一张做卡。** 不用 `run-create`、`task-create`、`--deps`；下一步由主控读完结果再派。Orca 的 completed 只说明跑完了，不代表通过。只读的分析和审查可以有限并行，见下面的「只读并行」。
 - **提示词照旧由 `task.ps1 prompt` 生成**，`dispatch` 用 `--spec-file` 传，不另写。
 
 ## 替换 `run`：`dispatch` 和 `collect`
@@ -37,9 +37,19 @@
 
 - 返修、复审加 `-Resume`：`dispatch` 对同一执行器上一次的 dispatch 用 `ORCA orchestration send`，相当于 `run -Resume`。
 - 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，transcript 里能看到上一轮。终端已被 Orca 释放（worker 退出）后也一样：2026-12-04 Campus Map Lab B0-1 返修时，codex 没有新建会话文件，返修提示词追加进第一轮的 `~\.codex\sessions\...\rollout-*.jsonl`。
-- 首审开新的 codex worker（不加 `-Resume`），不复用开发的。
+- 首审开新的审查 worker（不加 `-Resume`），不复用开发的。
 - 同一里程碑的后续卡，开发续接上一张卡的会话：`dispatch -ResumeFrom <上一张卡>`，从那张卡的 `state.json` 取同一执行器最后的 dispatch id（含它返修时的 follow_up）。审查不用它：每张卡首审开新会话。
 - 续接的 worker 起初停在上一张卡的工作树里，但能改新工作树里的文件（2026-12-05 Campus Map Lab B1-2、B1-3 实测：codex 续接后改动都落在新工作树，旧工作树无改动）。提示词里写明新工作树的绝对路径、让它先 cd 过去；`collect` 后顺手看一眼旧工作树的 `git status`。
+
+## 只读并行
+
+开发和合并照旧一张接一张。只读的事可以同时派几个 worker，前提是都看同一个稳定的快照：
+
+- **可以并行：**
+  - 卡流程以外的只读分析，比如疑难问题让两家各查一遍。不经 `task.ps1`，直接 `worker-start`，不写 `state.json`；跑完看一眼 `git status`。
+  - 里程碑架构审查分范围时，两家同时审（`workflow.md`）。
+- **同一张卡：** 独立审查照常 `task.ps1 dispatch`。要同时做专项检查（比如界面观感），派给不同的执行器；派给这张卡的开发执行器时，它算自检，不算审查门禁，而且不能走 `task.ps1`：`state.json` 按执行器记会话（`tools.md`），会覆盖它的开发会话，返修就续接错了。所以自检直接用 `worker-start` 派到同一个工作树，不写 `state.json`，提示词用审查模板填好、写明【只读】。等两个都结束再 `collect` 独立审查，以它的 `check -ReadOnly` 为准，有改动就退回快照、这一轮作废。
+- **收齐再动手：** 每个 worker 都 `collect` 完，主控才改文件（`workflow.md` 的「先 `collect` 再动手」）。几份报告由主控合成一份，统一分诊。
 
 ## 只读审查
 

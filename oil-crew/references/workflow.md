@@ -9,21 +9,34 @@
    - L3 指要先写规格的里程碑：跨几个子系统，卡与卡互相依赖，或者要一起定一批用户看得见的行为。其余写一份计划就够。
    - 计划写范围、分几张卡、批次，以及主控替用户定的默认值和后果。
    - 开工前把卡全部写好，每条细节都过三问（`templates.md`）。
+   - 每张卡按 `agents.md` 的「怎么选人」写一行「执行 / 审查 / 原因」。
+   - 复杂的里程碑先读够代码，查清依赖和影响范围再拆卡：选错人可以换，拆错卡要整个里程碑返工。
 3. **L3 挑刺一次。** 规格和卡片交给审查 Agent 挑刺（`templates.md` 的「方案挑刺」），不做第二轮；L1、L2 不挑刺。意见按 `triage.md` 分诊，每条的处理和理由记进规格。
 4. **给用户看，批准后才开工，并定好批次。** 用户一次批准整批，批内的卡按流程跑完，不逐张再问。返修要改设计，先改卡，再写提示词。
-5. **一张接一张做卡。** 卡不能并行做，因为 `check` 要求 master 从 `start` 起没动过。
-6. **每批做完就验收。** 写人工验收清单（见「验收」），用户验收通过后清理这一批的工作树和分支。
-7. **收尾。** 报告补上验收结果和清理记录；记忆里写下状态、遗留和用户的决定；新做法同步进 `AGENTS.md`。
+5. **一张接一张做卡，合并也一张一张来。** 卡不能并行开发，因为 `check` 要求 master 从 `start` 起没动过。只读的分析和审查可以有限并行，见 `orca.md` 的「只读并行」。
+6. **重要里程碑做一次架构审查，** 在批次验收之前，见下面的「里程碑架构审查」。
+7. **每批做完就验收。** 写人工验收清单（见「验收」），用户验收通过后清理这一批的工作树和分支。
+8. **收尾。** 报告补上验收结果和清理记录，并统计固定授权节点（开工、外部动作、批次验收、推送）之外找了用户几次、各为什么；记忆里写下状态、遗留和用户的决定；新做法同步进 `AGENTS.md`；会影响下次选人的执行表现补进 `model-profiles.md` 的自身执行记录。
 
 卡提前写好还有一个好处：一张卡的遗留，可以并进后面本来就要重写那段代码的卡。但只并好测的，见 `templates.md` 的「顺带修」。
 
 例：一个四张卡的里程碑，规格、全部卡片和挑刺用了 40 分钟，之后每张卡的准备只要 2–8 分钟。
 
+## 里程碑架构审查
+
+逐卡审查只看本卡的 diff，看不出几张卡攒下来的结构问题。
+- 例：四张卡都大改了同一个文件，它长到 2920 行，占全部源码的三成，16 次逐卡审查一次都没提到。
+
+- **什么时候做：** 本批的卡都合并之后、写验收清单之前。里程碑大改了一个子系统，或者两张以上的卡改了同一个文件，就做；零散修补的里程碑不做，在报告里写一句理由。
+- **谁来审：** 主控按 `model-profiles.md` 挑，厂商不能是本里程碑写过这个子系统代码的那一家。两家都写过时，按写的人分范围，让每家审对方写的部分，并在报告里写明独立性的限制；分不开就问用户。
+- **怎么跑：** 和方案挑刺一样（`templates.md`）：把 `templates\arch-review.md` 复制到里程碑目录填好，用 `run-delegate.ps1 -Runner <审查执行器> -Mode read` 跑，或者在 Orca 里派一个 worker；跑完看一眼 `git status`，确认仓库没被改。
+- **交付什么：** 一份只读的建议清单。主控逐条判断值不值得做，把值得做的写成候选任务卡附在报告里，验收时交给用户决定进不进后续里程碑。不自动开重构。
+
 ## 任务
 
 ```
 start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
-  →（返修 → check → 完整测试 → snapshot → 复审，最多 3 轮）
+  →（返修 → check → 完整测试 → snapshot → 复审，最多 3 轮返修，口径见 triage.md）
   → PASS →（合并前门禁）→ 主控同步 AGENTS.md → squash → 快进合并
 ```
 
@@ -31,13 +44,13 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 |---|---|---|
 | 开工 | `start`，填好 `card.md`，再 `test -Name base` | 记下基线测试结果 |
 | 开发提示词 | `prompt -Template agy-dev -Name r1-dev` | 同一里程碑的后续卡，在 `-Extra` 里说明旧工作树作废、行号可能漂移；用 Orca 时派发加 `-ResumeFrom <上一张卡>` |
-| 开发 | `run -Runner agy -Name r1-dev` | 看 `run` 和 `check` 的结论，再补查项目特有的卫生 |
+| 开发 | `run -Runner <开发执行器> -Role dev -Name r1-dev` | 看 `run` 和 `check` 的结论，再补查项目特有的卫生 |
 | 测试 | `test -Name r1` | 看汇总，也看每项的用时 |
 | 快照 | `snapshot -Name r1` | |
-| 审查 | `prompt -Template codex-review -Name r1-review`，再 `run -Runner codex -Name r1-review` | 首审开新会话，不带 `-Resume` |
+| 审查 | `prompt -Template codex-review -Name r1-review`，再 `run -Runner <审查执行器> -Role review -Name r1-review` | 首审开新会话，不带 `-Resume` |
 | 分诊 | 写 `fix-r1-items.md` | 按 `triage.md` 处理，不修的理由写进报告 |
-| 返修 | `prompt -Template agy-fix -Name r2-fix -Round 2 -Items fix-r1-items.md`，再 `run -Runner agy -Name r2-fix -Resume`、`test`、`snapshot` | |
-| 复审 | `prompt -Template codex-rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`，再 `run -Runner codex -Name r2-rereview -Resume` | 启动前核对提示词里真的带上了分诊说明 |
+| 返修 | `prompt -Template agy-fix -Name r2-fix -Round 2 -Items fix-r1-items.md`，再 `run -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`test`、`snapshot` | |
+| 复审 | `prompt -Template codex-rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`，再 `run -Runner <审查执行器> -Role review -Name r2-rereview -Resume` | 启动前核对提示词里真的带上了分诊说明 |
 | 门禁 | 项目配置了合并前门禁才跑 | |
 | 收尾 | 改 `AGENTS.md`，再 `snapshot -Name agents-md -Force` | |
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | 有批次授权就直接合并，没有就先问用户 |
@@ -48,7 +61,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 **会话：**
 - 不同里程碑开新会话；同一里程碑内每张卡的首审开新会话。
 - 同一张卡返修，开发和审查都续接旧会话。复审只看两件事：上一轮的问题修好没有，这次修复的 diff 有没有带进新问题；不重审整份改动。
-- 轮数到顶交给用户，不换新审查员。
+- 轮数口径、换人和什么时候交给用户，见 `triage.md` 的「谁说关闭、什么时候交给用户」。
 
 例：四张卡第一轮审查一共 22 条 P1。来源：顺带修的旧遗留和截图验证 10 条；主功能测试不够强或漏做卡上的项 7 条；规格写漏或有歧义 3 条；真实使用碰不到的边界 2 条。第一轮开发都把主路径做对了，返修主要不是因为卡片太大。
 
