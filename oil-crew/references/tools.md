@@ -22,7 +22,7 @@
 
 - **输出：** 每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错（2026-12-05 前会被悄悄丢掉）。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错（2026-12-05 前会被悄悄丢掉）。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 ## 项目配置（`crew.json`）
 
