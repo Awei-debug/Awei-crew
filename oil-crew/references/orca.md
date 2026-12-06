@@ -47,6 +47,10 @@
 
 - **可以并行：**
   - 卡流程以外的只读分析，比如疑难问题让两家各查一遍。不经 `task.ps1`，直接 `worker-start`，不写 `state.json`；跑完看一眼 `git status`。
+    - 没有 `collect`，报告要自己取出来存进任务目录，比如 `arch-review-report.md`。
+    - agy 的完整报告就是 `worker_done` 的正文：用 `orca orchestration inbox --run <run> --full --json` 读，按 `sequence` 取这个 dispatch 的最后一条 `worker_done`。run 号在 `worker-start` 的回执里。
+    - codex 的 `worker_done` 只是摘要，完整报告在 transcript 里，取法照 `task.ps1` 的 `collect`。
+    - 存好后 `worker-release`。
   - 里程碑架构审查分范围时，两家同时审（`workflow.md`）。
 - **同一张卡：** 独立审查照常 `task.ps1 dispatch`。要同时做专项检查（比如界面观感），派给不同的执行器；派给这张卡的开发执行器时，它算自检，不算审查门禁，而且不能走 `task.ps1`：`state.json` 按执行器记会话（`tools.md`），会覆盖它的开发会话，返修就续接错了。所以自检直接用 `worker-start` 派到同一个工作树，不写 `state.json`，提示词用审查模板填好、写明【只读】。等两个都结束再 `collect` 独立审查，以它的 `check -ReadOnly` 为准，有改动就退回快照、这一轮作废。
 - **收齐再动手：** 每个 worker 都 `collect` 完，主控才改文件（`workflow.md` 的「先 `collect` 再动手」）。几份报告由主控合成一份，统一分诊。
