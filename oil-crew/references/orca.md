@@ -1,6 +1,6 @@
 # 用 Orca 派发开发和审查
 
-Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md` 和 `triage.md` 执行，`task.ps1` 用 `dispatch` 和 `collect` 代替 `run`。Orca 接入实测记录在知识库的 `knowledge/tooling/agent-cli-facts.md`。
+Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md` 和 `triage.md` 执行，`task.ps1` 用 `dispatch` 和 `collect` 代替 `run`。Orca 接入实测记录在知识库的 `knowledge/tooling/agent-cli-facts.md`：Orca 或执行器的表现和本文对不上时先读它；仍对不上，在批次 `status.md` 记一条沉淀候选。
 
 ## 前提
 
@@ -27,12 +27,12 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 
 1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。新会话在通过 HEAD、工作树检查后用 `ORCA orchestration worker-start` 派发（agy 用 agent `antigravity`，codex 用 `codex`）。模型和推理强度取 `-Model` / `-Effort` 或 `oil-delegate\config.json` 的固定值。dispatch id、角色、模型和强度记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里的 Orca 提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。
-3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`：开发取 `worker_done` 正文；审查时 agy 没有 transcript，只能取 `worker_done` 正文，codex 取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个。所以审查模板都要求正文写完整报告。审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
-   - agy 只交了摘要、`collect` 报 `REVIEW_VERDICT_MISSING` 时，用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出完整报告。
+3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`：开发取 `worker_done` 正文；审查时 agy 取 `worker_done` 正文（它的 transcript 最后一段只是摘要），codex 取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个。所以审查模板都要求正文写完整报告。审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
+   - agy 只交了摘要、`collect` 报 `REVIEW_VERDICT_MISSING` 时，用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出完整报告（agy 改成 structured 模式后这条还能不能用【待核验】）。
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 
-两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.EXE`，以交互界面启动，带 `--dangerously-skip-permissions`，没有 transcript；codex 以 structured 模式启动 npm 版的 `codex app-server`。核对实际用的模型：agy 看进程命令行的 `--model`，codex 看会话日志；续接的回执里不带模型。
+两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.exe`，以 structured 模式启动（`agy.exe acp --process-per-session`），命令行不带模型；codex 以 structured 模式启动 npm 版的 `codex app-server`。核对实际用的模型：agy 看 `~\.gemini\antigravity-cli\brain\<会话>\.system_generated\logs\transcript.jsonl` 里的 `"model"` 字段（文件内容里出现的模型名不算），codex 看会话日志；续接的回执里不带模型。
 
 ## 续接
 
