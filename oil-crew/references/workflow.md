@@ -58,7 +58,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 | 步骤 | 命令 | 主控要做的 |
 |---|---|---|
 | 开工 | `start`，填好 `card.md`，再 `test -Name base` | 记下基线测试结果 |
-| 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 跨卡续接加 `-ResumeFrom <上一张卡>`，先按「会话」核对。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
+| 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
 | 测试 | `test -Name r1` | 看汇总，也看每项的用时。超时类失败先做 A/B：把失败的文件单独跑。单独跑能过，就是 CPU 争用，重跑门禁，两次结果都写进 `status.md`；不调大超时，也不当回归交返修 |
 | 快照 | `snapshot -Name r1` | |
 | 审查 | `prompt -Template review -Name r1-review`，再 `dispatch -Runner <审查执行器> -Role review -Name r1-review`，唤醒后 `collect` | 首审开新会话，不带 `-Resume` |
@@ -70,7 +70,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | 有批次授权就直接合并，没有就先问用户 |
 | 记录 | `status.md` 每轮加一行，改「当前」 | |
 
-没有 Orca 时，表里的 `dispatch` 加 `collect` 换成一条 `run`，参数相同（`tools.md` 的「回退」）。
+没有 Orca 时，表里的 `dispatch` 加 `collect` 换成一条 `run`，按 `tools.md` 的「回退」传参。
 
 ## 会话
 
@@ -82,8 +82,8 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 | 换里程碑或子系统 | 开新会话 | 开新会话 |
 
 - 上下文明显被污染、会话出过异常，主控也可以主动开新会话。
-- **续接前自己核对。** `dispatch` 现在只按执行器找上一次的会话，不看角色和模型：上一张卡 Sol 当审查、这张卡 Sol 当开发时，`-ResumeFrom` 会接上那个审查会话；agy 从 Hydrogen 换成 Neon 后续接，接上的还是 Hydrogen 的会话。派发前对照来源卡 `state.json` 的 `orca.runs` 和 `status.md` 的各轮记录，同一执行器最后一轮的角色或模型对不上，就开新会话。
-- **跨卡续接时，** `-Extra` 里写明：新工作树的绝对路径，先 cd 过去；旧工作树作废；行号可能漂移。`collect` 后看一眼旧工作树的 `git status`，应当没有改动。
+- 脚本已核对续接来源的角色、模型和推理强度。遇到 `RESUME_REFUSED`，按提示决定是否开新会话或沿用来源模型。
+- 跨卡续接时，`dispatch` 自动在原提示词前加工作树说明。`collect` 会核对开发报告里的 Git 根目录，并检查还在的旧工作树有无改动。
 - 复审只看两件事：上一轮的问题修好没有，这次修复的 diff 有没有带进新问题；不重审整份改动。
 - 换一次开发、换人后审查员的资格，见 `triage.md`。
 

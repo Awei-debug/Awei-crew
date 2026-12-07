@@ -6,13 +6,13 @@
 #   run       -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
 #             经 run-delegate.ps1 调用（dev 写，review 只读；不给 -Role 时 agy=dev、codex=review），提示词默认是 prompts\<名>.md；
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
-#   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-ResumeFrom <任务号>] [-Orca <命令>]
-#             用 Orca 派发（代替 run）：首次 worker-start（带上 oil-delegate\config.json 固定的模型和推理强度），
-#             -Resume 对同一 Runner 上一次的 dispatch 用 send 续接；-ResumeFrom 改从另一张卡的 state.json 取（同一里程碑的开发会话）；
-#             dispatch id 和角色记进 state.json，回执存 logs\<名>.dispatch.json。派完结束本轮，等 Orca 唤醒
+#   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-ResumeFrom <任务号>]
+#             [-Model <id>] [-Effort <low|medium|high|xhigh|max>] [-Orca <命令>]
+#             用 Orca 派发（代替 run）：首次 worker-start 用按次参数或配置固定值；续接核对角色、模型和强度后用 send。
+#             跨卡开发续接自动加工作树说明。派发记录写进 state.json，回执存 logs\<名>.dispatch.json
 #   collect   -Name <名> [-Orca <命令>]
 #             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段），
-#             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色按任务卡范围 check
+#             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
 #             按 crew.json 的 test_rules 查不许删测试（未配置则跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
@@ -45,7 +45,9 @@ param(
     [string]$Root = (Get-Location).Path,
     [string]$Delegate = (Join-Path $PSScriptRoot 'run-delegate.ps1'),
     [string]$Build = '',
-    [string]$Orca = $(if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } else { 'orca' })
+    [string]$Orca = $(if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } else { 'orca' }),
+    [ValidateNotNullOrEmpty()][string]$Model,
+    [ValidateSet('low', 'medium', 'high', 'xhigh', 'max')][string]$Effort
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false   # git 等外部命令的退出码由下面自己判断
@@ -92,6 +94,28 @@ function Get-PromptPath {
     $p = if ($PromptFile) { Resolve-Abs $PromptFile $origCwd } else { Join-Path $dir "prompts\$Name.md" }
     if (-not (Test-Path -LiteralPath $p)) { throw "没有提示词文件 $p" }
     $p
+}
+
+function Get-ReportGitRoot([string]$Report) {
+    # 报告的 Git 根只从首个非空行取，正文里的文件路径和命令不参与。
+    $line = $Report -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -First 1
+    if (-not $line) { return }
+    $label = '^(?:(?:[-+*]|\d+[.)])\s+)?(?:\*\*)?(?:当前(?:的)?\s*(?:\*\*\s*)?)?Git\s*(?:根(?:目录)?|root)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*'
+    $path = $line.Trim() -replace $label
+    $executable = '\.(?:exe|com|cmd|bat|ps1)'
+    if ($path -match '^(?:(?<quote>[`"''])(?<path>.+?)\k<quote>|\u201c(?<path>[^\u201d]+)\u201d|\u2018(?<path>[^\u2019]+)\u2019)(?<tail>.*)$') {
+        $tail = $Matches.tail
+        $path = $Matches.path
+        if ($tail -match '^\s*[-/][-\w]' -and $path -match ($executable + '$')) { return }
+    } else {
+        $path = $path -replace '(?:\s*(?:[。！？；，、,.!?]|（[^（）]*）|\([^()]*\)))+\s*$', ''
+        if ($path -match '[：`]' -or $path -match ($executable + '\s+[-/][-\w]')) { return }
+    }
+    if ($path -match '^(?:[a-z]:[\\/]|[\\/]{2}[^\\/\s]+[\\/][^\\/\s]+)[^<>:"|?*\x00-\x1f]*$') { return $path }
+}
+
+function Test-SameGitRoot([string]$Left, [string]$Right) {
+    $Left.Replace('\', '/').TrimEnd('/') -ieq $Right.Replace('\', '/').TrimEnd('/')
 }
 
 function Assert-ReadyToRun($State) {
@@ -245,6 +269,7 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
 }
 
 try {
+    if ($Command -ne 'dispatch' -and ($Model -or $Effort)) { throw '-Model 和 -Effort 只用于 dispatch' }
     if (-not (Test-Path -LiteralPath $crewFile)) {
         throw "缺少项目配置文件 $crewFile：请先在工具目录创建 crew.json（可用 init.ps1 生成），或用 -Root 指定工具目录"
     }
@@ -411,39 +436,78 @@ try {
     }
     'dispatch' {
         Need $Name '-Name'
-        $s = Read-State
+        $role = (Get-Role $Runner $Role).ToLowerInvariant()
+        $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
+        $pinFile = Join-Path $Root 'oil-delegate\config.json'
+        $pin = if (Test-Path -LiteralPath $pinFile) { Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+        $pinModel = if ($pin.runner_models -is [hashtable]) { [string]$pin.runner_models[$agent] } else { '' }
+        $pinEffort = if ($pin.runner_efforts -is [hashtable]) { [string]$pin.runner_efforts[$agent] } else { '' }
+        $modelId = if ($Model) { $Model } else { $pinModel }
+        $effortLevel = if ($Effort) { $Effort.ToLowerInvariant() } else { $pinEffort }
+        $title = "$Task-$Name"
+        $prev = ''
+        $oldWt = ''
+        $sourceTask = if ($ResumeFrom) { $ResumeFrom } else { $Task }
+        $crossTask = $sourceTask -ne $Task
+        if ($Resume -or $ResumeFrom) {
+            $srcFile = Join-Path $Root "tasks\$sourceTask\state.json"
+            $src = if (Test-Path -LiteralPath $srcFile) { Get-Content -LiteralPath $srcFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+            if ($src.orca.last -is [hashtable]) { $prev = [string]$src.orca.last[$Runner] }
+            $previousRun = if ($prev -and $src.orca.runs -is [hashtable]) {
+                $src.orca.runs.Values | Where-Object { $_.dispatch -ceq $prev } | Select-Object -First 1
+            }
+            $expected = [ordered]@{ role = $role; model = $modelId; effort = $effortLevel }
+            $differences = [System.Collections.Generic.List[string]]::new()
+            $modelHint = ''
+            if (-not $previousRun) {
+                $differences.Add("找不到派发记录（来源 dispatch='$prev'，本次 role='$role' model='$modelId' effort='$effortLevel'）")
+            } else {
+                foreach ($field in $expected.Keys) {
+                    $value = $expected[$field]
+                    $sourceValue = $previousRun[$field]
+                    if (-not $previousRun.ContainsKey($field)) {
+                        $differences.Add("$field 来源=<缺字段> 本次='$value'")
+                    } elseif ($sourceValue -isnot [string] -or $sourceValue -cne $value) {
+                        $differences.Add("$field 来源='$sourceValue' 本次='$value'")
+                        if ($field -eq 'model' -and $sourceValue -is [string] -and $sourceValue) {
+                            $modelHint = "；可加 -Model $(Quote-PsSingle $sourceValue) 续接原模型"
+                        }
+                    }
+                }
+            }
+            if ($crossTask -and $role -eq 'review') { $differences.Add('跨卡续接只用于开发（来源和本次角色均须为 dev）') }
+            if ($differences.Count) {
+                "RESUME_REFUSED $Name $Runner 来源卡 $sourceTask：$($differences -join '；')。开新会话：去掉 -Resume/-ResumeFrom$(if ($differences.Count -eq 1) { $modelHint })"
+                exit 1
+            }
+            $modelId = $previousRun.model
+            $effortLevel = $previousRun.effort
+            $oldWt = if ($crossTask) { Join-Path $Root "wt\$sourceTask" } else { [string]$previousRun.old_worktree }
+        } elseif ($Model -and $Model -cne $pinModel) {
+            $registered = if ($crew.models -is [hashtable]) { ,$crew.models[$Runner] }
+            if ($registered -isnot [array] -or $Model -cnotin $registered) {
+                throw "-Model '$Model' 未在 $crewFile 的 models.$Runner 中登记"
+            }
+        }
+
+        $s = if ($prev -and -not $crossTask) { $src } else { Read-State }
         $prompt = Get-PromptPath
         Assert-ReadyToRun $s
         $receiptFile = Join-Path $dir "logs\$Name.dispatch.json"
         if (Test-Path -LiteralPath $receiptFile) { throw "$receiptFile 已经存在：换一个 -Name" }
-        if (-not $s.Contains('orca')) { $s.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} } }
-        $title = "$Task-$Name"
-        $prev = ''
-        if ($Resume -or $ResumeFrom) {
-            $src = $s
-            if ($ResumeFrom) {
-                # 同一里程碑的后续卡续接上一张卡的开发会话
-                $srcFile = Join-Path $Root "tasks\$ResumeFrom\state.json"
-                if (-not (Test-Path -LiteralPath $srcFile)) { throw "没有 $srcFile，不能 -ResumeFrom $ResumeFrom" }
-                $src = Get-Content -LiteralPath $srcFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+        if ($prev) {
+            if ($crossTask) {
+                $body = Get-Content -LiteralPath $prompt -Raw -Encoding utf8
+                $prompt = Join-Path $dir "logs\$Name.sent.md"
+                $intro = "跨卡续接：先 cd 到新工作树 $wt。`n旧工作树 $oldWt 已作废，禁止再修改。`n行号可能漂移，请在新工作树中重新定位。`n`n"
+                Set-Content -LiteralPath $prompt -Value ($intro + $body) -Encoding utf8NoBOM -NoNewline
             }
-            $prev = if ($src.Contains('orca')) { [string]$src.orca.last[$Runner] } else { '' }
-            $from = if ($ResumeFrom) { "$ResumeFrom 的 " } else { '' }
-            if (-not $prev) { throw "${from}state.json 里没有 $Runner 的 Orca dispatch，不能续接" }
             $oArgs = @('orchestration', 'send', '--to', "dispatch:$prev", '--subject', $title, '--body-file', $prompt, '--json')
         } else {
-            $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
             $oArgs = @('orchestration', 'worker-start', '--environment', 'local', '--spec-file', $prompt,
                        '--worktree', "path:$($wt.Replace('\', '/'))", '--agent', $agent, '--task-title', $title, '--json')
-            # 模型和推理强度只固定在 oil-delegate\config.json，派发时显式传给 Orca，不依赖各 CLI 的全局默认
-            $pinFile = Join-Path $Root 'oil-delegate\config.json'
-            if (Test-Path -LiteralPath $pinFile) {
-                $pin = Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-                $pinModel = if ($pin.runner_models -is [hashtable]) { [string]$pin.runner_models[$agent] } else { '' }
-                $pinEffort = if ($pin.runner_efforts -is [hashtable]) { [string]$pin.runner_efforts[$agent] } else { '' }
-                if ($pinModel) { $oArgs += @('--model', $pinModel) }
-                if ($pinEffort) { $oArgs += @('--effort', $pinEffort) }
-            }
+            if ($modelId) { $oArgs += @('--model', $modelId) }
+            if ($effortLevel) { $oArgs += @('--effort', $effortLevel) }
         }
         $reply = Invoke-Orca $oArgs
         Set-Content -LiteralPath $receiptFile -Value $reply.Text -Encoding utf8NoBOM
@@ -455,8 +519,15 @@ try {
             exit 1
         }
         $id = [string]$res.dispatchId
+        if (-not $s.Contains('orca')) { $s.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} } }
+        $runInfo = [ordered]@{
+            runner = $Runner; role = $role; dispatch = $id; run = [string]$res.runId
+            started = (Get-Date).ToUniversalTime().ToString('o'); model = $modelId; effort = $effortLevel
+        }
+        if ($prev) { $runInfo.resumed_from = $sourceTask }
+        if ($oldWt) { $runInfo.old_worktree = $oldWt }
         $s.orca.last[$Runner] = $id
-        $s.orca.runs[$Name] = [ordered]@{ runner = $Runner; role = (Get-Role $Runner $Role); dispatch = $id; run = [string]$res.runId; started = (Get-Date).ToUniversalTime().ToString('o') }
+        $s.orca.runs[$Name] = $runInfo
         Save-State $s
         "DISPATCHED $Name $Runner dispatch=$id run=$($res.runId)" + $(if ($prev) { " resumed_from=$prev" } else { '' })
         "下一步：结束本轮，等 Orca 唤醒后运行 collect -Name $Name"
@@ -519,6 +590,30 @@ try {
             $lastLine = @($report -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
             if ($lastLine -match '^\W*(PASS|NEEDS_CHANGES)\W*$') { $verdict = $Matches[1] }
             else { $ok = $false; $notes.Add('REVIEW_VERDICT_MISSING 报告最后一行不是 PASS 或 NEEDS_CHANGES') }
+        } else {
+            $gitRoot = Get-ReportGitRoot $(if ($rnr -eq 'codex') { $report } else { [string]$done.body })
+            $oldWt = [string]$info.old_worktree
+            if ($gitRoot) {
+                if (-not (Test-SameGitRoot $gitRoot $wt)) {
+                    $ok = $false
+                    $notes.Add("WRONG_GIT_ROOT 报告是 $gitRoot，本卡工作树是 $wt")
+                }
+            } elseif ($info.resumed_from -and $info.resumed_from -ne $Task) {
+                $notes.Add('NOTE 跨卡续接的开发报告开头没有 Git 根目录')
+            }
+            if ($oldWt -and (Test-Path -LiteralPath $oldWt -PathType Container)) {
+                try { $oldRoot = Invoke-Git @('-C', $oldWt, 'rev-parse', '--show-toplevel') }
+                catch { $oldRoot = '' }
+                if (Test-SameGitRoot $oldRoot $oldWt) {
+                    $oldChanges = @(Invoke-Git @('-C', $oldWt, 'status', '--porcelain'))
+                    if ($oldChanges.Count) {
+                        $ok = $false
+                        $notes.Add("OLD_WORKTREE_CHANGED $oldWt（$($oldChanges.Count) 项改动）")
+                    }
+                } else {
+                    $notes.Add("NOTE 无法确认旧工作树 $oldWt 为 Git 工作树根目录")
+                }
+            }
         }
         $secs = ''
         try { $secs = ' ' + [int](([datetime]$done.created_at).ToUniversalTime() - ([datetime]$info.started).ToUniversalTime()).TotalSeconds + 's' } catch { }

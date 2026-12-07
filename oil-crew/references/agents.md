@@ -17,7 +17,7 @@
 ## 厂商、模型、执行器分开看
 
 - **执行器**是 `task.ps1 -Runner` 能调的 CLI，目前只有 `agy` 和 `codex`。主控是 Claude Code 本身，不经 Runner 派发；卡流程外的 Claude worker（设计原型、架构审查）直接在 Orca 里派。
-- **默认的模型和推理强度**固定在项目的 `oil-delegate\config.json`（`runner_models`、`runner_efforts`），`run` 和 `dispatch` 都按它派；agy 的强度写在模型名里（如 `gemini-4-hydrogen-xhigh`）。一个执行器同一时间只有一个默认模型。
+- **默认的模型和推理强度**固定在项目的 `oil-delegate\config.json`（`runner_models`、`runner_efforts`）。agy 的强度通常写在模型 ID 里（如 `gemini-4-hydrogen-xhigh`）。
 - 当前能派的：agy → Gemini 4 Hydrogen / Neon（Google），codex → GPT-6.2 Sol（OpenAI）。
 - 要加第三个执行器，得改 `task.ps1` 的 `-Runner` 和 `parse_run.py`，单独立项。
 
@@ -41,8 +41,8 @@
 3. **主控的额度优先。** 主控和 Claude worker 共用一份订阅：独立会话隔离上下文，不隔离额度。主控的额度一紧，规划、分诊、测试、集成都会停。可委派的活（架构审查、技术分析、方案挑刺）优先派给别家的执行器；Claude worker 只在明显更合适（如界面原型）或唯一合格时用，在计划或 `status.md` 记一句理由。主控自己的检索子 Agent 用最便宜的模型（`workflow.md`「主控的纪律」）。
 4. **审查按硬约束 1 配。** 当前 Google 家（Hydrogen、Neon）写的代码派 Sol 审，Sol 写的派 Neon 审。审查深度按这张卡的风险和已有的缺陷证据定，不按谁开发定。
 5. **推理强度：** 默认 xhigh；Opus、Sol 不用 max，用户明确同意才升。
-6. **按卡换模型：** 改项目 `oil-delegate\config.json` 的固定值，开新会话（模型只在新会话里生效）；期间别的派发也会用到它，用完改回。
-7. **派发前后核对配置真的生效。** 派发前看 CLI 版本和项目配置的固定值；派发后看实际用的模型：Orca 下 agy 看进程命令行的 `--model`，codex 看会话日志（`orca.md`）。对不上就停下报告，不静默回退、不换成别的模型凑合。
+6. **按卡换模型。** 用 `dispatch -Model <id>` 开新会话，需要时加 `-Effort <档位>`。新模型先通过下文「换之前先实测」的接入核对，再登记到 `crew.json` 的 `models`。
+7. **派发前后核对配置真的生效。** 派发前看 CLI 版本和本次选用的模型与强度。Orca 下 agy 看进程命令行的 `--model`，codex 看会话日志（`orca.md`）。对不上就停下报告，不静默回退、不换成别的模型凑合。
 
 ### 选人小结
 

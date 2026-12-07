@@ -1,6 +1,6 @@
 # 用 Orca 派发开发和审查
 
-Orca 是默认的派发路径。流程、门禁、分诊、git 一律照 `workflow.md` 和 `triage.md`；Orca 只替换 `task.ps1 run` 这一步，换成 `dispatch` 和 `collect`。下面的行为都实测过，经过记在知识库（`knowledge/tooling/agent-cli-facts.md`）。
+Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md` 和 `triage.md` 执行，`task.ps1` 用 `dispatch` 和 `collect` 代替 `run`。Orca 接入实测记录在知识库的 `knowledge/tooling/agent-cli-facts.md`。
 
 ## 前提
 
@@ -25,7 +25,7 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 一律照 `workfl
 
 `run` 一条命令做完的事，在 Orca 下拆成两条，中间隔着一次唤醒：
 
-1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。它先查 HEAD 在最近的快照上、工作树没有未提交的改动，再调 `ORCA orchestration worker-start`（agy 用 agent `antigravity`，codex 用 `codex`），并把 `oil-delegate\config.json` 固定的模型和推理强度作为 `--model`、`--effort` 传给 Orca。dispatch id 和角色记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里 Orca 的提示处理。
+1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。新会话在通过 HEAD、工作树检查后用 `ORCA orchestration worker-start` 派发（agy 用 agent `antigravity`，codex 用 `codex`）。模型和推理强度取 `-Model` / `-Effort` 或 `oil-delegate\config.json` 的固定值。dispatch id、角色、模型和强度记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里的 Orca 提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。
 3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`：开发取 `worker_done` 正文；审查时 agy 没有 transcript，只能取 `worker_done` 正文，codex 取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个。所以审查模板都要求正文写完整报告。审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
    - agy 只交了摘要、`collect` 报 `REVIEW_VERDICT_MISSING` 时，用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出完整报告。
@@ -36,11 +36,11 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 一律照 `workfl
 
 ## 续接
 
-- 返修、复审加 `-Resume`：`dispatch` 对同一执行器上一次的 dispatch 用 `ORCA orchestration send`，相当于 `run -Resume`。
+- 返修、复审加 `-Resume`。脚本按执行器取 `orca.last` 指向的 `orca.runs` 记录，核对角色、模型和强度后用 `ORCA orchestration send`。缺少记录、字段缺失或值不一致时返回 `RESUME_REFUSED`，由主控决定是否去掉续接参数开新会话。只有模型不一致时，可按提示用 `-Model` 指定来源模型。
 - 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，worker 退出、终端被释放后也一样。
 - 首审开新的审查 worker（不加 `-Resume`），不复用开发的。
-- **跨卡续接：** `dispatch -ResumeFrom <上一张卡>`，从那张卡的 `state.json` 取同一执行器最后的 dispatch id（含它返修时的 follow_up）。它只看执行器、不看角色和模型，续不续接先按 `workflow.md` 的「会话」核对。审查不用它：每张卡首审开新会话。
-- 续接的 worker 起初停在上一张卡的工作树里，回执里的工作区也一直写旧的，但能改新工作树里的文件。提示词里写明新工作树的绝对路径、让它先 cd 过去；`collect` 后顺手看一眼旧工作树的 `git status`。
+- `dispatch -ResumeFrom <上一张卡>` 用于跨卡开发续接，从来源卡的 `state.json` 取记录并按同样规则核对。脚本自动在原提示词前加说明，要求 worker 先进入新工作树、停止修改旧工作树，并提醒行号可能漂移。发出的正文存到 `logs\<名>.sent.md`。Orca 回执的工作区仍可能显示上一张卡的路径。
+- `collect` 核对开发报告开头的 Git 根目录，并检查仍存在的旧工作树的 `git status --porcelain`。跨卡报告缺 Git 根目录时会打印提示。结论见 `tools.md`。
 - **主控上下文压缩或换了会话后，** 派发会被拒（`consumer_fenced: worker-start needs the coordinator bound to the Run`）：新会话没绑定 Run。用 `ORCA orchestration run-use --id <run>` 重新绑定（run 号在之前的回执里，`run-current` 为空就是没绑），再用 `request-show --request <回执里的请求 id>` 确认被拒的那次没有生效。`dispatch` 不让同名回执重来，把失败的回执改名留下再重派。完整的恢复步骤见 `workflow.md` 的「恢复」。
 
 ### 找回别的会话开的 Agent

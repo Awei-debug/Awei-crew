@@ -11,18 +11,26 @@
 | `start` | 从配置的主分支建分支 `agent/<任务号>` 和工作树 `wt\<任务号>`，记下基线，把任务卡模板复制成 `card.md` |
 | `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符 |
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里同一执行器的会话；跑完自动 `check` |
-| `dispatch` | 用 Orca 派发，代替 `run`：首次 `worker-start`（带上 `oil-delegate\config.json` 固定的 `--model`、`--effort`），`-Resume` 对同一执行器上一次的 dispatch 用 `send` 续接；dispatch id 和角色记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
-| `collect` | Orca 送来 `worker_done` 后运行：报告原文存进 `logs\<名>.md`；审查角色读结论、用只读模式 `check`，开发角色按任务卡范围 `check`；还没交回时打印 `COLLECT_PENDING` |
+| `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。派发记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
+| `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。还没交回时打印 `COLLECT_PENDING` |
 | `check` | 检查本轮的改动，见下 |
 | `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，只查主分支、HEAD 和分支 |
 | `squash` | 留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
 
-- **角色：** `run`、`dispatch` 可加 `-Role dev|review`。dev 写、按任务卡范围检查；review 只读、要求最后一行是结论。不加时沿用 agy=dev、codex=review。同一任务里一个执行器只担一个角色，因为会话按执行器续接。
+- `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
+- `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值，仅当次生效。`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时两个参数只参与来源比对。`run` 传这两个参数会报错。
+- `orca.runs[<名>]` 总会记录 `model` 和 `effort`，缺省值记空串。续接时沿用来源记录里的值，并用 `resumed_from` 记来源卡号。跨卡时用 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。跨卡发出的正文存 `logs\<名>.sent.md`。
 - **输出：** 每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
 - **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+
+| 结论或问题 | 含义 |
+|---|---|
+| `RESUME_REFUSED` | 续接记录或字段缺失、角色/模型/强度不同，或尝试跨卡续接审查会话。脚本在调用 Orca 和写状态前退出 |
+| `WRONG_GIT_ROOT` | 开发报告首个非空行里的 Git 根目录和本卡工作树不同，按斜杠统一、忽略大小写和末尾斜杠后比对。跨卡派发当轮的报告缺路径时只提示 |
+| `OLD_WORKTREE_CHANGED` | `old_worktree` 记录的旧工作树仍存在，且 `git status --porcelain` 报告有改动。旧目录还在但已无法确认为工作树根目录时只提示 |
 
 ## 项目配置（`crew.json`）
 
@@ -36,6 +44,7 @@
 | `python` | 是 | Python 解释器路径（供 `run-delegate.ps1`、`parse_run.py` 和命令中的 `{{PYTHON}}` 使用） |
 | `test_command` | 是 | 测试命令（字符串，在工作树目录下通过 pwsh 执行；支持 `{{WT}}`、`{{PYTHON}}`、`{{REPO}}`、`{{ROOT}}`、`{{TASK}}`、`{{BRANCH}}`、`{{MAIN_BRANCH}}`）。按退出码判通过与否；若输出包含 `SUITE <名> ran=... failed=... skipped=... seconds=... OK\|FAILED` 行，则照旧汇总显示各套件耗时 |
 | `rules` | 是 | 提示词里「先读哪份规则」的说明，填入模板的 `{{RULES}}`（可引用 `{{WT}}`） |
+| `models` | 否 | 按执行器登记可用的模型 ID，如 `{"agy": ["gemini-4-neon-xhigh"], "codex": ["gpt-6.2-sol"]}` |
 | `test_rules` | 否 | `check` 检查「不许删测试」的规则对象；省略或设为 `null` 时跳过该检查并在结论注明 `[跳过删测试检查：未配置 test_rules]` |
 | `test_rules.file_pattern` | 配 `test_rules` 时必填 | 匹配测试文件相对路径（`/` 分隔）的正则，如 `(^\|/)tests/[^/]+\.py$` |
 | `test_rules.name_pattern` | 配 `test_rules` 时必填 | 从测试文件行提取测试名的正则（优先取第 1 个非空捕获组），如 `^\s*def (test\w*)\s*\(` |
