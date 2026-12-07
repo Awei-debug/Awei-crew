@@ -27,7 +27,7 @@
 
 1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。它先查 HEAD 在最近的快照上、工作树没有未提交的改动，再调 `ORCA orchestration worker-start`（agy 用 agent `antigravity`，codex 用 `codex`；角色默认 agy=dev、codex=review，`-Role` 可互换），并把 `oil-delegate\config.json` 固定的模型和推理强度作为 `--model`、`--effort` 传给 Orca。dispatch id 和角色记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里 Orca 的提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。
-3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`，开发取 `worker_done` 正文，审查取 transcript 里最后一段 assistant 文本（codex 的 `worker_done` 只是摘要）。agy 没有 transcript，只能取 `worker_done` 正文：2026-12-04 agy 只交了摘要，`collect` 报 `REVIEW_VERDICT_MISSING`，完整报告只能用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出来。所以两个审查模板都要求 `worker_done` 正文写完整报告；审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
+3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`，开发取 `worker_done` 正文，审查取 transcript 里最后一段 assistant 文本（codex 的 `worker_done` 只是摘要）。agy 没有 transcript，只能取 `worker_done` 正文：2026-12-04 agy 只交了摘要，`collect` 报 `REVIEW_VERDICT_MISSING`，完整报告只能用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出来。所以两个审查模板都要求 `worker_done` 正文写完整报告。codex 续接的会话里常反过来：完整报告写进 `worker_done`，交付后再补一句短话，收集时这句话可能还没写完；所以 codex 两者取长的（2026-12-07 Campus Map Lab B3-F2 修，此前 B3-F1 r2-fix 只存下了卡名）。审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 
@@ -40,6 +40,16 @@
 - 首审开新的审查 worker（不加 `-Resume`），不复用开发的。
 - 同一里程碑的后续卡，开发续接上一张卡的会话：`dispatch -ResumeFrom <上一张卡>`，从那张卡的 `state.json` 取同一执行器最后的 dispatch id（含它返修时的 follow_up）。审查不用它：每张卡首审开新会话。
 - 续接的 worker 起初停在上一张卡的工作树里，但能改新工作树里的文件（2026-12-05 Campus Map Lab B1-2、B1-3 实测：codex 续接后改动都落在新工作树，旧工作树无改动）。提示词里写明新工作树的绝对路径、让它先 cd 过去；`collect` 后顺手看一眼旧工作树的 `git status`。
+
+### 找回别的会话开的 Agent
+
+换了主控会话，或者要用用户自己开的会话（比如做原型的设计会话），按 dispatch 续派会被拒（`forbidden: Dispatch … does not belong to this caller or Run`）：dispatch 只对派它的那个 run 开放。改按 Orca 会话 ID 找（2026-12-07 Campus Map Lab B3-F2 视觉审查实测）：
+
+- **找：** 用户在标签页上 Copy Orca Session ID 给你，或者 `ORCA agent list --json` 按 `title` 找。`ORCA agent show <id> --json` 看它在哪个工作区、什么状态。
+- **发：** 聊天会话用 `ORCA agent send orca_session_id:<id> "<消息>" --json`。消息只能写在命令行里，长任务说明写成文件，消息里给路径让它读。终端 agent 不能 `agent send`，用 `orchestration send --to <终端句柄>`。
+- **等：** `ORCA agent wait <requestId> --timeout 600 --json`，一次最多 600 秒；`timed_out` 就再等，放后台循环。`done` 且 `outcome: success` 才算答完。
+- **取：** `ORCA agent read <id> --json`，取 `result.entries` 里最后一条 `kind: message`、`role: assistant` 的 `text`，存进任务目录。提示词里要求它「最后一条回复写完整报告」。
+- 不经 `task.ps1`、不写 `state.json`；自己核对工作树的 `git status`。消息来自主控不是用户，它可能回头找用户确认，要先告诉用户。
 
 ## 只读并行
 
