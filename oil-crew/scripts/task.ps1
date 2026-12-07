@@ -15,7 +15,8 @@
 #             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
-#             按 crew.json 的 test_rules 查不许删测试（未配置则跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
+#             按 crew.json 的 test_rules 查删测试（旧断言多重集全在时只提示 TEST_RENAMED，少断言或未配 assert_pattern 判 TEST_REMOVED；
+#             测试名都在但少旧断言只提示；新增跳过行判 TEST_SKIPPED；未配置 test_rules 时跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
 #   test      -Name <名>    在工作树里跑 crew.json 配置的 test_command，输出进 logs\<名>.log，按退出码或 SUITE 行汇总打印一行结论
 #   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 只查主分支、HEAD 和分支（主控自己的改动）
 #   squash    -MessageFile <文件> [-Onto <提交>]
@@ -191,6 +192,113 @@ function Get-TestNameCounts([string[]]$Lines, [regex]$Pattern) {
     $counts
 }
 
+function Get-CountDiffNames(
+    [System.Collections.Generic.Dictionary[string, int]]$Expected,
+    [System.Collections.Generic.Dictionary[string, int]]$Actual
+) {
+    $diff = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in ($Expected.GetEnumerator() | Sort-Object Key)) {
+        $actualCount = 0
+        $null = $Actual.TryGetValue($entry.Key, [ref]$actualCount)
+        if ($actualCount -lt $entry.Value) {
+            $delta = $entry.Value - $actualCount
+            $diff.Add($(if ($entry.Value -gt 1) { "$($entry.Key)(x$delta)" } else { $entry.Key }))
+        }
+    }
+    $diff
+}
+
+function Get-TrimmedAssertCounts([string[]]$Lines, [regex]$Pattern) {
+    $counts = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+    $total = 0
+    foreach ($line in $Lines) {
+        if ($null -ne $line -and $Pattern.IsMatch($line)) {
+            $key = $line.Trim()
+            $prev = 0
+            $null = $counts.TryGetValue($key, [ref]$prev)
+            $counts[$key] = $prev + 1
+            $total++
+        }
+    }
+    [pscustomobject]@{ Counts = $counts; Total = $total }
+}
+
+function Get-MissingCount(
+    [System.Collections.Generic.Dictionary[string, int]]$Expected,
+    [System.Collections.Generic.Dictionary[string, int]]$Actual
+) {
+    $missing = 0
+    foreach ($entry in $Expected.GetEnumerator()) {
+        $actualCount = 0
+        $null = $Actual.TryGetValue($entry.Key, [ref]$actualCount)
+        if ($actualCount -lt $entry.Value) {
+            $missing += ($entry.Value - $actualCount)
+        }
+    }
+    $missing
+}
+
+function Get-MatchingLineCount([string[]]$Lines, [regex]$Pattern) {
+    $count = 0
+    foreach ($line in $Lines) {
+        if ($null -ne $line -and $Pattern.IsMatch($line)) { $count++ }
+    }
+    $count
+}
+
+function Invoke-TrackedTestRenameScan(
+    [string[]]$Changed,
+    [string[]]$Deleted,
+    [bool]$CollectOnly
+) {
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $renamed = [System.Collections.Generic.List[string]]::new()
+    $trackedTests = @($Changed | Where-Object { $testFileRegex.IsMatch($_) -and $Deleted -notcontains $_ })
+    foreach ($f in $trackedTests) {
+        $old = @(Invoke-Git @('-C', $wt, 'show', "HEAD:$f"))
+        $new = @(Get-Content -LiteralPath (Join-Path $wt $f) -Encoding utf8 | Where-Object { $null -ne $_ })
+        $oldCounts = Get-TestNameCounts $old $testNameRegex
+        $newCounts = Get-TestNameCounts $new $testNameRegex
+        $gone = Get-CountDiffNames $oldCounts $newCounts
+        $added = Get-CountDiffNames $newCounts $oldCounts
+        $oldSkips = Get-MatchingLineCount $old $testSkipRegex
+        $newSkips = Get-MatchingLineCount $new $testSkipRegex
+        $skipAdded = $newSkips - $oldSkips
+        if (-not $CollectOnly -and $skipAdded -gt 0) {
+            $problems.Add("TEST_SKIPPED ${f}：新增 $skipAdded 处")
+        }
+
+        if ($null -ne $testAssertRegex) {
+            $oldAsserts = Get-TrimmedAssertCounts $old $testAssertRegex
+            $newAsserts = Get-TrimmedAssertCounts $new $testAssertRegex
+            $missingAsserts = Get-MissingCount $oldAsserts.Counts $newAsserts.Counts
+            if ($gone.Count) {
+                if ($oldAsserts.Total -gt 0 -and $missingAsserts -eq 0) {
+                    # 本文件同时新增跳过时不误报为安全改名（含 -Force 收集改名时）
+                    if ($skipAdded -le 0) {
+                        $addedText = if ($added.Count) { $added -join ', ' } else { '无' }
+                        $msg = "TEST_RENAMED ${f}：去掉 $($gone -join ', ')；新增 ${addedText}；旧断言 $($oldAsserts.Total) 行都在"
+                        $notes.Add($msg)
+                        $renamed.Add($msg)
+                    }
+                } elseif (-not $CollectOnly) {
+                    if ($oldAsserts.Total -eq 0) {
+                        $problems.Add("TEST_REMOVED ${f}：$($gone -join ', ')（旧版没有匹配 assert_pattern 的断言行，认不出改名）")
+                    } else {
+                        $problems.Add("TEST_REMOVED ${f}：$($gone -join ', ')（少了 $missingAsserts 行旧断言）")
+                    }
+                }
+            } elseif (-not $CollectOnly -and $missingAsserts -gt 0) {
+                $notes.Add("NOTE ${f} 少了 $missingAsserts 行旧断言，请审查看有没有改写或放宽")
+            }
+        } elseif (-not $CollectOnly -and $gone.Count) {
+            $problems.Add("TEST_REMOVED ${f}：$($gone -join ', ')（没配 assert_pattern，认不出改名）")
+        }
+    }
+    [pscustomobject]@{ Problems = $problems; Notes = $notes; Renamed = $renamed }
+}
+
 function Expand-TestTokens([string]$Text, [string]$PyPath) {
     if ($Text.Contains('{{PYTHON}}') -and -not $PyPath) {
         throw "$crewFile 缺少 python 字段（test_command 引用了 {{PYTHON}}）"
@@ -217,6 +325,7 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
     $all       = @($changed) + @($untracked)
     $present   = @($all | Where-Object { $deleted -notcontains $_ })
     $skipTestTag = ''
+    $renamed = [System.Collections.Generic.List[string]]::new()
     if ($Mode -eq 'readonly') {
         foreach ($f in $all) { $problems.Add("CHANGED $f（这一步不许有任何改动）") }
     } elseif ($Mode -eq 'scope') {
@@ -230,33 +339,18 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
             if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $problems.Add("BOM $f") }
         }
         if ($hasTestRules) {
-            $trackedTests = @($changed | Where-Object { $testFileRegex.IsMatch($_) -and $deleted -notcontains $_ })
-            foreach ($f in $trackedTests) {
-                $old = @(Invoke-Git @('-C', $wt, 'show', "HEAD:$f"))
-                $new = @(Get-Content -LiteralPath (Join-Path $wt $f) -Encoding utf8)
-                $oldCounts = Get-TestNameCounts $old $testNameRegex
-                $newCounts = Get-TestNameCounts $new $testNameRegex
-                $gone = [System.Collections.Generic.List[string]]::new()
-                foreach ($entry in ($oldCounts.GetEnumerator() | Sort-Object Key)) {
-                    $newCount = 0
-                    $null = $newCounts.TryGetValue($entry.Key, [ref]$newCount)
-                    if ($newCount -lt $entry.Value) {
-                        $missingCount = $entry.Value - $newCount
-                        $gone.Add($(if ($entry.Value -gt 1) { "$($entry.Key)(x$missingCount)" } else { $entry.Key }))
-                    }
-                }
-                # 改名或同文件同名减少也会报在这里：主控确认后可用 snapshot -Force 提交
-                if ($gone.Count) { $problems.Add("TEST_REMOVED $f：$($gone -join ', ')") }
-                if ($null -ne $testAssertRegex) {
-                    $before = @($old | Select-String -Pattern $testAssertRegex).Count
-                    $after = @($new | Select-String -Pattern $testAssertRegex).Count
-                    if ($after -lt $before) { $notes.Add("NOTE $f 的断言行从 $before 减到 $after，请审查看有没有放宽") }
-                }
-            }
+            $scan = Invoke-TrackedTestRenameScan -Changed $changed -Deleted $deleted -CollectOnly $false
+            foreach ($p in $scan.Problems) { $problems.Add($p) }
+            foreach ($n in $scan.Notes) { $notes.Add($n) }
+            foreach ($rItem in $scan.Renamed) { $renamed.Add($rItem) }
         } else {
             $notes.Add('NOTE 未配置 test_rules，跳过删测试检查')
             $skipTestTag = ' [跳过删测试检查：未配置 test_rules]'
         }
+    } elseif ($Mode -eq 'refs' -and $hasTestRules -and $null -ne $testAssertRegex) {
+        $scan = Invoke-TrackedTestRenameScan -Changed $changed -Deleted $deleted -CollectOnly $true
+        foreach ($n in $scan.Notes) { $notes.Add($n) }
+        foreach ($rItem in $scan.Renamed) { $renamed.Add($rItem) }
     }
     $stat = (@(Invoke-Git @('-C', $wt, 'diff', '--shortstat', 'HEAD')) -join ' ').Trim()
     $summary = "$Label changed=$($changed.Count) untracked=$($untracked.Count)" + $(if ($stat) { " ($stat)" } else { '' }) + $skipTestTag
@@ -265,7 +359,7 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'checks') | Out-Null
     (@($display) + "changed: $($changed -join ', ')" + "untracked: $($untracked -join ', ')") |
         Set-Content -LiteralPath (Join-Path $dir "checks\$Label.txt") -Encoding utf8NoBOM
-    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Lines = $display }
+    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Lines = $display; Renamed = @($renamed) }
 }
 
 try {
@@ -306,21 +400,25 @@ try {
     $rules = if ($crew.ContainsKey('rules') -and $null -ne $crew.rules) { ([string]$crew.rules).Trim() } else { '' }
     $testCommand = $crew.test_command
 
+    $defaultSkipPattern = '^\s*(?:@(?:unittest\.skip\w*\b|skip(?:If|Unless)?\s*\()|@?pytest\.mark\.skip\w*\b|pytestmark\s*=\s*(?:[\[\(][^\r\n]*?)?pytest\.mark\.skip\w*\b|(?:(?:def|if|elif|else)\b[^:\r\n]*:\s*)?(?:self\.skipTest|pytest\.skip)\s*\(|(?:it|test|describe)(?:\.concurrent)?\.skip\w*\b|x(?:it|test|describe)(?:\.each)?\s*\()'
     $hasTestRules = $false
     [regex]$testFileRegex = $null
     [regex]$testNameRegex = $null
     [regex]$testAssertRegex = $null
+    [regex]$testSkipRegex = $null
     if ($crew.ContainsKey('test_rules') -and $null -ne $crew.test_rules) {
         if ($crew.test_rules -isnot [hashtable]) { throw "$crewFile 的 test_rules 必须是 JSON 对象" }
         $fp = if ($crew.test_rules.ContainsKey('file_pattern') -and $null -ne $crew.test_rules.file_pattern) { [string]$crew.test_rules.file_pattern } else { '' }
         $np = if ($crew.test_rules.ContainsKey('name_pattern') -and $null -ne $crew.test_rules.name_pattern) { [string]$crew.test_rules.name_pattern } else { '' }
         $ap = if ($crew.test_rules.ContainsKey('assert_pattern') -and $null -ne $crew.test_rules.assert_pattern) { [string]$crew.test_rules.assert_pattern } else { '' }
+        $sp = if ($crew.test_rules.ContainsKey('skip_pattern') -and $null -ne $crew.test_rules.skip_pattern) { [string]$crew.test_rules.skip_pattern } else { '' }
         if ($fp -or $np) {
             if (-not $fp -or -not $np) { throw "$crewFile 的 test_rules 需要同时配置 file_pattern 和 name_pattern" }
             try {
                 $testFileRegex = [regex]::new($fp)
                 $testNameRegex = [regex]::new($np)
-                if ($ap) { $testAssertRegex = [regex]::new($ap) }
+                if ($ap) { $testAssertRegex = [regex]::new($ap, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) }
+                $testSkipRegex = [regex]::new($(if ($sp) { $sp } else { $defaultSkipPattern }))
             } catch {
                 throw "$crewFile 的 test_rules 正则表达式无效：$($_.Exception.Message)"
             }
@@ -350,6 +448,21 @@ try {
         $text = Get-Content -LiteralPath $tplPath -Raw -Encoding utf8
         if ($Extra -and -not $text.Contains('{{EXTRA}}')) { throw "模板 $Template 没有 {{EXTRA}} 占位，-Extra 会被丢掉" }
         $snaps = @($s.snapshots)
+        $renamedSource = if ($Template -eq 'rereview') {
+            if ($snaps.Count -ge 1) { @($snaps[-1]) } else { @() }
+        } else {
+            $snaps
+        }
+        $renamedLines = @(foreach ($snap in $renamedSource) {
+            if ($snap -is [hashtable] -and $snap.ContainsKey('renamed') -and $null -ne $snap.renamed) {
+                @($snap.renamed | Where-Object { $_ })
+            }
+        })
+        $renamedSection = if ($renamedLines.Count) {
+            "`n`n【测试改名（仅核对文件内旧断言行未丢失；请逐个核对去掉的用例名：覆盖挪到了哪里、语义是否等价，「新增 无」的要特别查是不是真删）】`n" + (($renamedLines | ForEach-Object { "- $_" }) -join "`n")
+        } else {
+            ''
+        }
         $values = [ordered]@{
             RULES = $rules
             TASK = $Task; WT = $wt; BRANCH = $branch; BASE = $s.base; HEAD = $s.head
@@ -365,13 +478,20 @@ try {
             $itemsPath = Resolve-Abs $Items $origCwd
             $values.ITEMS = (Get-Content -LiteralPath $itemsPath -Raw -Encoding utf8).Trim()
         }
-        foreach ($k in @($values.Keys)) {
-            $v = [string]$values[$k]
-            if ($text.Contains("{{$k}}") -and -not $v -and $k -ne 'EXTRA') { throw "模板里的 {{$k}} 没有给值" }
-            $text = $text.Replace("{{$k}}", $v)
+        $segments = $text.Split([string[]]@('{{RENAMED_TESTS}}'), [StringSplitOptions]::None)
+        $rendered = [System.Collections.Generic.List[string]]::new()
+        foreach ($rawSeg in $segments) {
+            $seg = $rawSeg
+            foreach ($k in @($values.Keys)) {
+                $v = [string]$values[$k]
+                if ($seg.Contains("{{$k}}") -and -not $v -and $k -ne 'EXTRA') { throw "模板里的 {{$k}} 没有给值" }
+                $seg = $seg.Replace("{{$k}}", $v)
+            }
+            $left = @([regex]::Matches($seg, '\{\{[A-Z_]+\}\}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            if ($left.Count) { throw "模板里还有不认识的占位符：$($left -join ' ')" }
+            $rendered.Add($seg)
         }
-        $left = @([regex]::Matches($text, '\{\{[A-Z_]+\}\}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
-        if ($left.Count) { throw "模板里还有不认识的占位符：$($left -join ' ')" }
+        $text = @($rendered) -join $renamedSection
         if ($text.Length -ge 30000) { throw "提示词有 $($text.Length) 个字符，超过 30000（命令行长度的上限）" }
         $out = Join-Path $dir "prompts\$Name.md"
         Set-Content -LiteralPath $out -Value $text -Encoding utf8NoBOM -NoNewline
@@ -684,7 +804,9 @@ try {
         Invoke-Git @('-C', $wt, 'commit', '-q', '-m', "wip(${Task}): $Name") | Out-Null
         $sha = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
         $s.head = $sha
-        $s.snapshots = @($s.snapshots) + @([ordered]@{ name = $Name; sha = $sha })
+        $snap = [ordered]@{ name = $Name; sha = $sha }
+        if ($r.Renamed.Count) { $snap.renamed = [string[]]@($r.Renamed) }
+        $s.snapshots = @($s.snapshots) + @($snap)
         Save-State $s
         "SNAPSHOT $Name $($sha.Substring(0, 7))"
     }

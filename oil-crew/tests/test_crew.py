@@ -1082,6 +1082,14 @@ class CrewTests(unittest.TestCase):
         self.assertIn("`dispatch` 按 `orca.last[执行器]` 续接", roles)
         self.assertIn("`run` 按 `sessions[执行器]` 续接", roles)
 
+    def test_tools_documents_test_rules_and_rename_notes(self):
+        text = (REFERENCES_DIR / "tools.md").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert_row = next(line for line in lines if line.startswith("| `test_rules.assert_pattern`"))
+        self.assertIn("旧版没有任何匹配 `assert_pattern` 的断言行时判 `TEST_REMOVED`", assert_row)
+        self.assertIn("选行时不区分大小写", assert_row)
+        self.assertIn("只有旧断言行确实消失时", text)
+
     def test_parse_run_reads_verdict_by_mode_not_runner(self):
         base = self.make_temp_dir()
         home = base / "home"
@@ -1358,6 +1366,7 @@ class CrewTests(unittest.TestCase):
         r_a = _run_pwsh(TASK_PS1, ["check", "-Task", "T04", "-Name", "del-js", "-Root", str(tool_a)], base, env)
         self.assertEqual(r_a.returncode, 1, r_a.stdout + r_a.stderr)
         self.assertIn("TEST_REMOVED spec/app.spec.js：removes_two", r_a.stdout)
+        self.assertIn("没配 assert_pattern，认不出改名", r_a.stdout)
 
         # Case B: no test_rules configured -> skips check and notes it in conclusion.
         tool_b = base / "crew_b"
@@ -1419,7 +1428,8 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_dup.returncode, 1, r_dup.stdout + r_dup.stderr)
         self.assertIn("TEST_REMOVED tests/test_dup.py：test_dup(x1)", r_dup.stdout)
 
-        # Changing only case of a test name must also be caught as removed.
+        # Changing only case of a test name with assertions preserved reports case-sensitive rename;
+        # dropping an assertion alongside the case-only rename triggers TEST_REMOVED on test_Case.
         _write_lf(
             dup_file,
             (
@@ -1430,9 +1440,531 @@ class CrewTests(unittest.TestCase):
                 "    def test_case(self):\n        self.assertTrue(True)\n"
             ),
         )
+        r_case_ok = _run_pwsh(TASK_PS1, ["check", "-Task", "T06", "-Name", "case-ok", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r_case_ok.returncode, 0, r_case_ok.stdout + r_case_ok.stderr)
+        self.assertIn("TEST_RENAMED tests/test_dup.py：去掉 test_Case；新增 test_case；旧断言 3 行都在", r_case_ok.stdout)
+
+        _write_lf(
+            dup_file,
+            (
+                "import unittest\n\n"
+                "class TestDup(unittest.TestCase):\n"
+                "    def test_dup(self):\n        self.assertTrue(True)\n"
+                "    def test_dup(self):\n        self.assertTrue(True)\n"
+                "    def test_case(self):\n        pass\n"
+            ),
+        )
         r_case = _run_pwsh(TASK_PS1, ["check", "-Task", "T06", "-Name", "case1", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_case.returncode, 1, r_case.stdout + r_case.stderr)
         self.assertIn("TEST_REMOVED tests/test_dup.py：test_Case", r_case.stdout)
+        self.assertIn("少了 1 行旧断言", r_case.stdout)
+
+    def test_check_rename_merge_weakening_and_prompts(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+        _write_lf(
+            repo / "tests" / "test_app.py",
+            (
+                "import unittest\n\n"
+                "class TestApp(unittest.TestCase):\n"
+                "    def test_alpha(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+                "        self.assertTrue(True)\n"
+                "    def test_beta(self):\n"
+                "        self.assertEqual(2 + 2, 4)\n"
+            ),
+        )
+        _write_lf(
+            repo / "tests" / "test_helper.py",
+            (
+                "import unittest\n\n"
+                "def helper_check():\n"
+                "    return True\n\n"
+                "class TestHelper(unittest.TestCase):\n"
+                "    def test_helper_only(self):\n"
+                "        helper_check()\n"
+            ),
+        )
+        _write_lf(
+            repo / "tests" / "test_plain.py",
+            (
+                "import unittest\n\n"
+                "class TestPlain(unittest.TestCase):\n"
+                "    def test_plain(self):\n"
+                "        self.assertEqual('Foo', 'Foo')\n"
+                "    def test_dup_a(self):\n"
+                "        self.assertIsNotNone(1)\n"
+                "    def test_dup_b(self):\n"
+                "        self.assertIsNotNone(1)\n"
+            ),
+        )
+        _git(repo, ["add", "-A"], env)
+        _git(repo, ["commit", "-m", "add test suites"], env)
+
+        tool_dir = base / "crew"
+        init_res = _run_pwsh(INIT_PS1, ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable], base, env)
+        self.assertEqual(init_res.returncode, 0, init_res.stdout + init_res.stderr)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["start", "-Task", "T10", "-Root", str(tool_dir)], base, env).returncode, 0)
+
+        wt = tool_dir / "wt" / "T10"
+        task_dir = tool_dir / "tasks" / "T10"
+        card = task_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\ntests/*\n```"))
+
+        def task(*args: str) -> subprocess.CompletedProcess[str]:
+            return _run_pwsh(TASK_PS1, [*args, "-Task", "T10", "-Root", str(tool_dir)], base, env)
+
+        test_app = wt / "tests" / "test_app.py"
+        test_helper = wt / "tests" / "test_helper.py"
+        test_plain = wt / "tests" / "test_plain.py"
+        app_orig = test_app.read_text(encoding="utf-8")
+        helper_orig = test_helper.read_text(encoding="utf-8")
+        plain_orig = test_plain.read_text(encoding="utf-8")
+
+        # 1. No renames: review prompt omits the renamed-tests section.
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 1\n")
+        r_s0 = task("snapshot", "-Name", "s0_src")
+        self.assertEqual(r_s0.returncode, 0, r_s0.stdout + r_s0.stderr)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "rev0").returncode, 0)
+        rev0_text = (task_dir / "prompts" / "rev0.md").read_text(encoding="utf-8")
+        self.assertNotIn("测试改名", rev0_text)
+        self.assertNotIn("TEST_RENAMED", rev0_text)
+        self.assertNotRegex(rev0_text, r"\{\{[A-Z_]+\}\}")
+        s0_state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn("renamed", s0_state["snapshots"][0])
+
+        # 2. Weakening & deletion anti-bypass cases -> TEST_REMOVED, returncode 1.
+        # 2a. Rename + drop one assertion line.
+        _write_lf(
+            test_app,
+            app_orig.replace("def test_alpha(self):", "def test_alpha2(self):").replace("        self.assertTrue(True)\n", ""),
+        )
+        r_weak = task("check", "-Name", "weak")
+        self.assertEqual(r_weak.returncode, 1, r_weak.stdout + r_weak.stderr)
+        self.assertIn("TEST_REMOVED tests/test_app.py：test_alpha", r_weak.stdout)
+        self.assertIn("少了 1 行旧断言", r_weak.stdout)
+
+        # 2b. Rename + swap assertion (same total count, different assertion) -> still TEST_REMOVED.
+        _write_lf(
+            test_app,
+            app_orig.replace("def test_alpha(self):", "def test_alpha2(self):").replace(
+                "self.assertTrue(True)", "self.assertFalse(False)"
+            ),
+        )
+        r_swap = task("check", "-Name", "swap")
+        self.assertEqual(r_swap.returncode, 1, r_swap.stdout + r_swap.stderr)
+        self.assertIn("TEST_REMOVED tests/test_app.py：test_alpha", r_swap.stdout)
+        self.assertIn("少了 1 行旧断言", r_swap.stdout)
+
+        # 2c. Delete helper-only test in a file with 0 matched assertions in HEAD -> TEST_REMOVED, not passed as rename.
+        _write_lf(
+            test_helper,
+            helper_orig.replace("    def test_helper_only(self):\n        helper_check()\n", ""),
+        )
+        r_zero_assert = task("check", "-Name", "zero-assert")
+        self.assertEqual(r_zero_assert.returncode, 1, r_zero_assert.stdout + r_zero_assert.stderr)
+        self.assertIn("TEST_REMOVED tests/test_helper.py：test_helper_only", r_zero_assert.stdout)
+        self.assertNotIn("TEST_RENAMED", r_zero_assert.stdout)
+        _write_lf(test_helper, helper_orig)
+        _write_lf(test_app, app_orig)
+
+        # 2d. Case-only difference in assertion literal while renaming -> TEST_REMOVED.
+        _write_lf(
+            test_plain,
+            plain_orig.replace("def test_plain(self):", "def test_plain2(self):").replace("'Foo'", "'foo'"),
+        )
+        r_case_assert = task("check", "-Name", "case-assert")
+        self.assertEqual(r_case_assert.returncode, 1, r_case_assert.stdout + r_case_assert.stderr)
+        self.assertIn("TEST_REMOVED tests/test_plain.py：test_plain", r_case_assert.stdout)
+
+        # 2e. Duplicate assertion multiset check: removing one duplicate test + its assertion -> TEST_REMOVED.
+        _write_lf(
+            test_plain,
+            plain_orig.replace("    def test_dup_b(self):\n        self.assertIsNotNone(1)\n", ""),
+        )
+        r_dup_assert = task("check", "-Name", "dup-assert")
+        self.assertEqual(r_dup_assert.returncode, 1, r_dup_assert.stdout + r_dup_assert.stderr)
+        self.assertIn("TEST_REMOVED tests/test_plain.py：test_dup_b", r_dup_assert.stdout)
+
+        # 3. Assertion-only modification (names unchanged, same line count) -> NOTE only, CHECK_OK.
+        _write_lf(test_plain, plain_orig.replace("'Foo'", "'Bar'"))
+        r_mod = task("check", "-Name", "mod-assert")
+        self.assertEqual(r_mod.returncode, 0, r_mod.stdout + r_mod.stderr)
+        self.assertIn("CHECK_OK", r_mod.stdout)
+        self.assertIn("NOTE tests/test_plain.py 少了 1 行旧断言", r_mod.stdout)
+        self.assertNotIn("断言行从", r_mod.stdout)
+        _write_lf(test_plain, plain_orig)
+
+        # 4. Pure rename with different indentation -> CHECK_OK, TEST_RENAMED, snapshot without -Force.
+        renamed_app = (
+            "import unittest\n\n"
+            "class TestApp(unittest.TestCase):\n"
+            "    def test_alpha_renamed(self):\n"
+            "        if True:\n"
+            "            self.assertEqual(1 + 1, 2)\n"
+            "            self.assertTrue(True)\n"
+            "    def test_beta(self):\n"
+            "        self.assertEqual(2 + 2, 4)\n"
+        )
+        _write_lf(test_app, renamed_app)
+        r_ren = task("check", "-Name", "ren1")
+        self.assertEqual(r_ren.returncode, 0, r_ren.stdout + r_ren.stderr)
+        self.assertIn("CHECK_OK", r_ren.stdout)
+        expected_ren1 = "TEST_RENAMED tests/test_app.py：去掉 test_alpha；新增 test_alpha_renamed；旧断言 3 行都在"
+        self.assertIn(expected_ren1, r_ren.stdout)
+        r_s1 = task("snapshot", "-Name", "s1")
+        self.assertEqual(r_s1.returncode, 0, r_s1.stdout + r_s1.stderr)
+
+        # 5. Merge two tests into one new test with all assertions preserved -> CHECK_OK, snapshot without -Force.
+        merged_app = (
+            "import unittest\n\n"
+            "class TestApp(unittest.TestCase):\n"
+            "    def test_combined(self):\n"
+            "        self.assertEqual(1 + 1, 2)\n"
+            "        self.assertTrue(True)\n"
+            "        self.assertEqual(2 + 2, 4)\n"
+        )
+        _write_lf(test_app, merged_app)
+        r_mrg = task("check", "-Name", "mrg1")
+        self.assertEqual(r_mrg.returncode, 0, r_mrg.stdout + r_mrg.stderr)
+        self.assertIn("CHECK_OK", r_mrg.stdout)
+        expected_ren2 = "TEST_RENAMED tests/test_app.py：去掉 test_alpha_renamed, test_beta；新增 test_combined；旧断言 3 行都在"
+        self.assertIn(expected_ren2, r_mrg.stdout)
+        r_s2 = task("snapshot", "-Name", "s2")
+        self.assertEqual(r_s2.returncode, 0, r_s2.stdout + r_s2.stderr)
+
+        state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["snapshots"][1]["renamed"], [expected_ren1])
+        self.assertEqual(state["snapshots"][2]["renamed"], [expected_ren2])
+
+        # 6. review prompt carries all TEST_RENAMED lines from base with per-case review instructions.
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "rev1").returncode, 0)
+        rev1_text = (task_dir / "prompts" / "rev1.md").read_text(encoding="utf-8")
+        self.assertIn("【测试改名（仅核对文件内旧断言行未丢失；请逐个核对去掉的用例名", rev1_text)
+        self.assertIn("「新增 无」的要特别查是不是真删", rev1_text)
+        self.assertIn(expected_ren1, rev1_text)
+        self.assertIn(expected_ren2, rev1_text)
+        self.assertNotRegex(rev1_text, r"\{\{[A-Z_]+\}\}")
+
+        # 7. rereview after a non-rename snapshot omits the renamed-tests section.
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        self.assertEqual(task("snapshot", "-Name", "s3").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_none", "-Round", "2", "-Ids", "F1").returncode, 0)
+        rerv_none = (task_dir / "prompts" / "rerv_none.md").read_text(encoding="utf-8")
+        self.assertNotIn("测试改名", rerv_none)
+        self.assertNotIn("TEST_RENAMED", rerv_none)
+        self.assertNotRegex(rerv_none, r"\{\{[A-Z_]+\}\}")
+
+        # 8. Merge two tests into an existing test name (added = 无) -> rereview carries only this round's rename.
+        _write_lf(
+            test_plain,
+            (
+                "import unittest\n\n"
+                "class TestPlain(unittest.TestCase):\n"
+                "    def test_plain(self):\n"
+                "        self.assertEqual('Foo', 'Foo')\n"
+                "    def test_dup_a(self):\n"
+                "        self.assertIsNotNone(1)\n"
+                "        self.assertIsNotNone(1)\n"
+            ),
+        )
+        r_s4 = task("snapshot", "-Name", "s4")
+        self.assertEqual(r_s4.returncode, 0, r_s4.stdout + r_s4.stderr)
+        expected_ren4 = "TEST_RENAMED tests/test_plain.py：去掉 test_dup_b；新增 无；旧断言 3 行都在"
+        self.assertIn(expected_ren4, r_s4.stdout)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_has", "-Round", "3", "-Ids", "F2").returncode, 0)
+        rerv_has = (task_dir / "prompts" / "rerv_has.md").read_text(encoding="utf-8")
+        self.assertIn("【测试改名（仅核对文件内旧断言行未丢失；请逐个核对去掉的用例名", rerv_has)
+        self.assertIn(expected_ren4, rerv_has)
+        self.assertNotIn(expected_ren1, rerv_has)
+        self.assertNotIn(expected_ren2, rerv_has)
+
+        # 9. snapshot -Force still collects TEST_RENAMED from clean file while bypassing gate on skipped file.
+        _write_lf(
+            test_app,
+            (
+                "import unittest\n\n"
+                "class TestApp(unittest.TestCase):\n"
+                "    def test_combined_v2(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+                "        self.assertTrue(True)\n"
+                "        self.assertEqual(2 + 2, 4)\n"
+            ),
+        )
+        _write_lf(
+            test_plain,
+            (
+                "import unittest\n\n"
+                "class TestPlain(unittest.TestCase):\n"
+                "    @unittest." + "skip('verified')\n"
+                "    def test_plain(self):\n"
+                "        self.assertEqual('Foo', 'Foo')\n"
+                "    def test_dup_a(self):\n"
+                "        self.assertIsNotNone(1)\n"
+                "        self.assertIsNotNone(1)\n"
+            ),
+        )
+        r_chk_skip = task("check", "-Name", "pre-force")
+        self.assertEqual(r_chk_skip.returncode, 1, r_chk_skip.stdout + r_chk_skip.stderr)
+        self.assertIn("TEST_SKIPPED tests/test_plain.py：新增 1 处", r_chk_skip.stdout)
+
+        r_s5 = task("snapshot", "-Name", "s5_force", "-Force")
+        self.assertEqual(r_s5.returncode, 0, r_s5.stdout + r_s5.stderr)
+        expected_ren5 = "TEST_RENAMED tests/test_app.py：去掉 test_combined；新增 test_combined_v2；旧断言 3 行都在"
+        self.assertIn(expected_ren5, r_s5.stdout)
+        state_after_force = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_force["snapshots"][-1]["renamed"], [expected_ren5])
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "rev_force").returncode, 0)
+        rev_force = (task_dir / "prompts" / "rev_force.md").read_text(encoding="utf-8")
+        self.assertIn(expected_ren5, rev_force)
+
+    def test_check_skip_detection_builtin_and_custom_skip_pattern(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+        _write_lf(
+            repo / "tests" / "test_py.py",
+            (
+                "import unittest\n\n"
+                "class TestPy(unittest.TestCase):\n"
+                "    def test_one(self):\n"
+                "        self.assertEqual(1, 1)\n"
+                "    def test_two(self):\n"
+                "        self.assertEqual(2, 2)\n"
+            ),
+        )
+        _write_lf(
+            repo / "tests" / "test_pytest.py",
+            "def test_p1():\n    assert 1 == 1\n\ndef test_p2():\n    assert 2 == 2\n",
+        )
+        _write_lf(
+            repo / "spec" / "app.test.ts",
+            (
+                "describe('suite', () => {\n"
+                "  it('works', () => { expect(1).toBe(1); });\n"
+                "  test('runs', () => { expect(2).toBe(2); });\n"
+                "  describe('nested', () => {\n"
+                "    it('deep', () => { expect(3).toBe(3); });\n"
+                "  });\n"
+                "});\n"
+            ),
+        )
+        _git(repo, ["add", "-A"], env)
+        _git(repo, ["commit", "-m", "add py and ts tests"], env)
+
+        tool_dir = base / "crew"
+        init_res = _run_pwsh(
+            INIT_PS1,
+            [
+                "-Root",
+                str(tool_dir),
+                "-Repo",
+                str(repo),
+                "-Python",
+                sys.executable,
+                "-TestFilePattern",
+                "(^|/)(tests/test_.*\\.py|spec/.*\\.test\\.ts)$",
+                "-TestNamePattern",
+                "^\\s*(?:def (test\\w*)\\s*\\(|it\\('([^']+)')",
+                "-AssertPattern",
+                "(self\\.assert\\w*\\s*\\(|^\\s*assert\\s|expect\\()",
+            ],
+            base,
+            env,
+        )
+        self.assertEqual(init_res.returncode, 0, init_res.stdout + init_res.stderr)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["start", "-Task", "T11", "-Root", str(tool_dir)], base, env).returncode, 0)
+
+        wt = tool_dir / "wt" / "T11"
+        card = tool_dir / "tasks" / "T11" / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\ntests/*\nspec/*\n```"))
+
+        def task(*args: str) -> subprocess.CompletedProcess[str]:
+            return _run_pwsh(TASK_PS1, [*args, "-Task", "T11", "-Root", str(tool_dir)], base, env)
+
+        py_file = wt / "tests" / "test_py.py"
+        pytest_file = wt / "tests" / "test_pytest.py"
+        ts_file = wt / "spec" / "app.test.ts"
+        py_orig = py_file.read_text(encoding="utf-8")
+        pytest_orig = pytest_file.read_text(encoding="utf-8")
+        ts_orig = ts_file.read_text(encoding="utf-8")
+
+        # 1. Built-in unittest & pytest skips -> TEST_SKIPPED, returncode 1.
+        _write_lf(
+            py_file,
+            py_orig.replace("    def test_one(self):\n", "    @unittest." + "skip('wip')\n    def test_one(self):\n")
+            .replace("        self.assertEqual(2, 2)\n", "        self." + "skipTest('later')\n        self.assertEqual(2, 2)\n"),
+        )
+        _write_lf(
+            pytest_file,
+            "import pytest\n\n@pytest.mark." + "skip(reason='wip')\n" + pytest_orig.replace(
+                "    assert 2 == 2\n", "    pytest." + "skip('later')\n    assert 2 == 2\n"
+            ),
+        )
+        r_py = task("check", "-Name", "py-skip")
+        self.assertEqual(r_py.returncode, 1, r_py.stdout + r_py.stderr)
+        self.assertIn("TEST_SKIPPED tests/test_py.py：新增 2 处", r_py.stdout)
+        self.assertIn("TEST_SKIPPED tests/test_pytest.py：新增 2 处", r_py.stdout)
+        _write_lf(py_file, py_orig)
+        _write_lf(pytest_file, pytest_orig)
+
+        # 1b. pytestmark list with skip not first + bare @skip/@skipIf/@skipUnless from unittest.
+        _write_lf(
+            pytest_file,
+            "import pytest\n\npytestmark = [pytest.mark.slow, pytest.mark." + "skip(reason='wip')]\n\n" + pytest_orig,
+        )
+        _write_lf(
+            py_file,
+            "from unittest import skip, skipIf, skipUnless\n"
+            + py_orig.replace("    def test_one(self):\n", "    @skip" + "('wip')\n    def test_one(self):\n")
+            .replace(
+                "    def test_two(self):\n",
+                "    @skipIf" + "(True, 'wip')\n    @skipUnless" + "(False, 'wip')\n    def test_two(self):\n",
+            ),
+        )
+        r_py_extra = task("check", "-Name", "py-skip-extra")
+        self.assertEqual(r_py_extra.returncode, 1, r_py_extra.stdout + r_py_extra.stderr)
+        self.assertIn("TEST_SKIPPED tests/test_pytest.py：新增 1 处", r_py_extra.stdout)
+        self.assertIn("TEST_SKIPPED tests/test_py.py：新增 3 处", r_py_extra.stdout)
+        _write_lf(py_file, py_orig)
+        _write_lf(pytest_file, pytest_orig)
+
+        # 2. TS: changing it( to it.skip( -> TEST_SKIPPED, returncode 1, and not misreported as TEST_RENAMED.
+        _write_lf(ts_file, ts_orig.replace("  it('works'", "  it." + "skip('works'"))
+        r_ts_it = task("check", "-Name", "ts-it-skip")
+        self.assertEqual(r_ts_it.returncode, 1, r_ts_it.stdout + r_ts_it.stderr)
+        self.assertIn("TEST_SKIPPED spec/app.test.ts：新增 1 处", r_ts_it.stdout)
+        self.assertNotIn("TEST_RENAMED", r_ts_it.stdout)
+
+        # 3. TS: test.skip(, describe.skip(, xit( -> TEST_SKIPPED.
+        _write_lf(
+            ts_file,
+            ts_orig.replace("  test('runs'", "  test." + "skip('runs'")
+            .replace("  describe('nested'", "  describe." + "skip('nested'")
+            .replace("    it('deep'", "    x" + "it('deep'"),
+        )
+        r_ts_all = task("check", "-Name", "ts-more-skip")
+        self.assertEqual(r_ts_all.returncode, 1, r_ts_all.stdout + r_ts_all.stderr)
+        self.assertIn("TEST_SKIPPED spec/app.test.ts：新增 3 处", r_ts_all.stdout)
+        _write_lf(ts_file, ts_orig)
+
+        # 4. Untracked test file with skip is ignored.
+        untracked = wt / "tests" / "test_untracked.py"
+        _write_lf(untracked, "import unittest\nclass U(unittest.TestCase):\n    @unittest." + "skip('new')\n    def test_u(self):\n        pass\n")
+        r_untracked = task("check", "-Name", "untracked-skip")
+        self.assertEqual(r_untracked.returncode, 0, r_untracked.stdout + r_untracked.stderr)
+        untracked.unlink()
+
+        # 5. Custom skip_pattern overrides built-in skip detection.
+        crew_path = tool_dir / "crew.json"
+        crew = json.loads(crew_path.read_text(encoding="utf-8"))
+        crew["test_rules"]["skip_pattern"] = "^\\s*@custom_skip\\b"
+        _write_lf(crew_path, json.dumps(crew, indent=2))
+
+        _write_lf(py_file, py_orig.replace("    def test_one(self):\n", "    @unittest." + "skip('ignored')\n    def test_one(self):\n"))
+        r_override_ok = task("check", "-Name", "custom-ignore")
+        self.assertEqual(r_override_ok.returncode, 0, r_override_ok.stdout + r_override_ok.stderr)
+        self.assertNotIn("TEST_SKIPPED", r_override_ok.stdout)
+
+        _write_lf(py_file, py_orig.replace("    def test_one(self):\n", "    @custom_skip\n    def test_one(self):\n"))
+        r_custom_hit = task("check", "-Name", "custom-hit")
+        self.assertEqual(r_custom_hit.returncode, 1, r_custom_hit.stdout + r_custom_hit.stderr)
+        self.assertIn("TEST_SKIPPED tests/test_py.py：新增 1 处", r_custom_hit.stdout)
+
+        # 6. Invalid skip_pattern regex exits 2.
+        crew["test_rules"]["skip_pattern"] = "[invalid("
+        _write_lf(crew_path, json.dumps(crew, indent=2))
+        r_bad_re = task("check", "-Name", "bad-skip-re")
+        self.assertEqual(r_bad_re.returncode, 2, r_bad_re.stdout + r_bad_re.stderr)
+        self.assertIn("test_rules 正则表达式无效", r_bad_re.stdout)
+
+    def test_prompt_renamed_token_literal_and_case_insensitive_assert_pattern(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+        spec_orig = (
+            "describe('tokens', () => {\n"
+            "  it('handles {{OLD_TOKEN}}', () => {\n"
+            "    ASSERT_EQ(1, 1);\n"
+            "    ASSERT_EQ('Foo', 'Foo');\n"
+            "  });\n"
+            "});\n"
+        )
+        _write_lf(repo / "spec" / "token.test.ts", spec_orig)
+        _git(repo, ["add", "-A"], env)
+        _git(repo, ["commit", "-m", "add token ts test"], env)
+
+        tool_dir = base / "crew"
+        init_res = _run_pwsh(
+            INIT_PS1,
+            [
+                "-Root",
+                str(tool_dir),
+                "-Repo",
+                str(repo),
+                "-Python",
+                sys.executable,
+                "-TestFilePattern",
+                "^spec/.*\\.test\\.ts$",
+                "-TestNamePattern",
+                "^\\s*it\\('([^']+)'",
+                "-AssertPattern",
+                "assert_eq\\(",
+            ],
+            base,
+            env,
+        )
+        self.assertEqual(init_res.returncode, 0, init_res.stdout + init_res.stderr)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["start", "-Task", "T12", "-Root", str(tool_dir)], base, env).returncode, 0)
+
+        wt = tool_dir / "wt" / "T12"
+        task_dir = tool_dir / "tasks" / "T12"
+        card = task_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nspec/*\n```"))
+        spec_file = wt / "spec" / "token.test.ts"
+
+        def task(*args: str) -> subprocess.CompletedProcess[str]:
+            return _run_pwsh(TASK_PS1, [*args, "-Task", "T12", "-Root", str(tool_dir)], base, env)
+
+        # F6: lowercase assert_pattern selects uppercase ASSERT_EQ, while trimmed content comparison stays case-sensitive.
+        _write_lf(spec_file, spec_orig.replace("    ASSERT_EQ(1, 1);\n", "").replace("'Foo'", "'foo'"))
+        r_case_diff = task("check", "-Name", "case-diff")
+        self.assertEqual(r_case_diff.returncode, 0, r_case_diff.stdout + r_case_diff.stderr)
+        self.assertIn("NOTE spec/token.test.ts 少了 2 行旧断言", r_case_diff.stdout)
+
+        _write_lf(
+            spec_file,
+            spec_orig.replace("handles {{OLD_TOKEN}}", "handles {{NEW_TOKEN}}").replace("    ASSERT_EQ(1, 1);\n", ""),
+        )
+        r_drop_macro = task("check", "-Name", "drop-macro")
+        self.assertEqual(r_drop_macro.returncode, 1, r_drop_macro.stdout + r_drop_macro.stderr)
+        self.assertIn("TEST_REMOVED spec/token.test.ts：handles {{OLD_TOKEN}}（少了 1 行旧断言）", r_drop_macro.stdout)
+
+        # F5: test names containing {{UPPER_TOKEN}} literals pass check/snapshot and prompt without triggering unknown-placeholder error.
+        _write_lf(spec_file, spec_orig.replace("handles {{OLD_TOKEN}}", "handles {{NEW_TOKEN}}"))
+        r_ok = task("check", "-Name", "tok-rename")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("TEST_RENAMED spec/token.test.ts：去掉 handles {{OLD_TOKEN}}；新增 handles {{NEW_TOKEN}}；旧断言 2 行都在", r_ok.stdout)
+        r_snap = task("snapshot", "-Name", "s1")
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+
+        r_rev = task("prompt", "-Template", "review", "-Name", "rev-tok")
+        self.assertEqual(r_rev.returncode, 0, r_rev.stdout + r_rev.stderr)
+        rev_text = (task_dir / "prompts" / "rev-tok.md").read_text(encoding="utf-8")
+        self.assertIn("handles {{OLD_TOKEN}}", rev_text)
+        self.assertIn("handles {{NEW_TOKEN}}", rev_text)
+
+        r_rerv = task("prompt", "-Template", "rereview", "-Name", "rerv-tok", "-Round", "2", "-Ids", "F1")
+        self.assertEqual(r_rerv.returncode, 0, r_rerv.stdout + r_rerv.stderr)
+        rerv_text = (task_dir / "prompts" / "rerv-tok.md").read_text(encoding="utf-8")
+        self.assertIn("handles {{NEW_TOKEN}}", rerv_text)
 
     def test_parse_run_reads_config_and_flags_model_mismatch(self):
         base = self.make_temp_dir()

@@ -24,7 +24,7 @@
 - **输出：** 每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从上一轮快照后起各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 | 结论或问题 | 含义 |
 |---|---|
@@ -48,7 +48,8 @@
 | `test_rules` | 否 | `check` 检查「不许删测试」的规则对象；省略或设为 `null` 时跳过该检查并在结论注明 `[跳过删测试检查：未配置 test_rules]` |
 | `test_rules.file_pattern` | 配 `test_rules` 时必填 | 匹配测试文件相对路径（`/` 分隔）的正则，如 `(^\|/)tests/[^/]+\.py$` |
 | `test_rules.name_pattern` | 配 `test_rules` 时必填 | 从测试文件行提取测试名的正则（优先取第 1 个非空捕获组），如 `^\s*def (test\w*)\s*\(` |
-| `test_rules.assert_pattern` | 否 | 统计断言行数的正则，减少时只提示不拦；省略时不统计断言数 |
+| `test_rules.assert_pattern` | 否 | 匹配断言行的正则（选行时不区分大小写，去首尾空白后按区分大小写的多重集比对）：测试名减少且旧版有匹配断言并都在时记 `TEST_RENAMED` 只提示不拦，少了旧断言或旧版没有任何匹配 `assert_pattern` 的断言行时判 `TEST_REMOVED`；测试名都在但少了旧断言时只提示不拦；省略时认不出改名，少测试名一律判 `TEST_REMOVED` |
+| `test_rules.skip_pattern` | 否 | 覆盖内置的跳过测试行正则（内置覆盖 unittest、pytest、Vitest/Jest 常见跳过写法）；新增跳过行时判 `TEST_SKIPPED` 失败 |
 
 ## 初始化（`init.ps1`）
 
@@ -68,15 +69,11 @@ pwsh -NoProfile -File <oil-crew>\scripts\init.ps1 -Root <工具目录> -Repo <�
 | HEAD 在最近的快照上，分支没换 | 通用 |
 | 改动都在任务卡 `allow` 代码块列出的文件里 | 通用 |
 | 没删文件 | 通用 |
-| 没删测试；断言变少只提示，不拦 | 通用。按 `crew.json` 的 `test_rules` 识别；未配置时跳过并在结论注明 |
+| 没删测试、没新增跳过；改名且文件内旧断言都在只提示（`TEST_RENAMED`），只改或少了旧断言只提示 | 通用。按 `crew.json` 的 `test_rules` 识别（含 `assert_pattern` 多重集比对、内置或 `skip_pattern` 跳过检查）；未配置时跳过并在结论注明 |
 | 改过的文本文件无 BOM；CRLF 只提示 | 通用 |
 | `-ReadOnly`：什么都不许改，用于审查这类只读运行 | 通用 |
 
-- 测试改了名、或者一个用例拆成几个，也会报"删了测试"。按下面的步骤核实：
-  1. 把旧用例和新用例里的断言行各自排序；
-  2. 用 `comm` 比，确认旧的一条不少；
-  3. 用 `snapshot -Force` 提交；
-  4. 在 `status.md` 里写明新旧用例名的对应关系。
+- 只有 `TEST_REMOVED`、`TEST_SKIPPED` 才需要主控核实，核实后用 `snapshot -Force` 提交。改名按文件内断言行多重集比对，不解析函数体：只有旧断言行确实消失时（如断言挪进辅助函数且文件内无同文旧断言）才会报 `TEST_REMOVED`；若同文件另有匹配 `assert_pattern` 的旧断言都在，删掉无断言用例也会记成 `TEST_RENAMED`，交审查逐个核对。
 - 主控每轮还要补查项目特有的卫生（写在项目的 `AGENTS.md` 里）。
 - 审查提示词里写明"这些主控已经查过"，审查就能把时间花在需要判断的地方。
 
