@@ -501,8 +501,12 @@ try {
             $texts = foreach ($m in ($msgs | Where-Object { $_.role -eq 'assistant' } | Sort-Object { [double]$_.timestamp })) {
                 foreach ($b in @($m.blocks)) { if ($b.type -eq 'text' -and $b.text) { $b.text } }
             }
-            $report = @($texts) | Select-Object -Last 1
-            if (-not $report) { $report = [string]$done.body; $notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的摘要') }
+            $report = [string](@($texts) | Select-Object -Last 1)
+            # 续接的会话里 codex 常把完整报告写进 worker_done，交付后再补一句短话；
+            # 收集时这句短话可能还没写完（B3-F2 只存下了「B3-F2」）。两者取长的。
+            $body = [string]$done.body
+            if (-not $report) { $report = $body; $notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的正文') }
+            elseif ($body.Length -gt $report.Length) { $report = $body; $notes.Add('NOTE worker_done 正文比 transcript 最后一段长，存的是 worker_done 的正文') }
         } else {
             $report = "Subject: $($done.subject)`n`n$($done.body)"
         }

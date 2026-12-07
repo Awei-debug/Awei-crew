@@ -783,6 +783,18 @@ class CrewTests(unittest.TestCase):
         self.assertNotIn("review=", r.stdout)
         self.assertNotIn("REVIEW_VERDICT_MISSING", r.stdout)
         self.assertIn("CHECK_OK r1-dev", r.stdout)
+        self.assertEqual((task_dir / "logs" / "r1-dev.md").read_text(encoding="utf-8").strip(), "改了 src/app.py，快测通过")
+
+        # 续接的会话：完整报告在 worker_done 正文，transcript 最后只有一句还没写完的短话，取长的
+        long_body = "- 改了 src/app.py\n- 快测 3 项通过\n- 没照搬的地方：无"
+        transcript["result"]["transcript"]["messages"].append(
+            {"role": "assistant", "timestamp": 2, "blocks": [{"type": "text", "text": "T01"}]})
+        _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 done", long_body)])
+        r = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("存的是 worker_done 的正文", r.stdout)
+        self.assertEqual((task_dir / "logs" / "r1-dev.md").read_text(encoding="utf-8").strip(), long_body)
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
 
         # agy 当审查：只带模型（配置里没有 agy 的推理强度），读 worker_done 正文最后一行的结论，只读检查
