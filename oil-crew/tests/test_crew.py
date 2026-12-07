@@ -466,7 +466,7 @@ class CrewTests(unittest.TestCase):
         # 3. prompt & run r1-dev
         r_p1 = _run_pwsh(
             TASK_PS1,
-            ["prompt", "-Task", "T01", "-Template", "agy-dev", "-Name", "r1-dev", "-Root", str(tool_dir)],
+            ["prompt", "-Task", "T01", "-Template", "dev", "-Name", "r1-dev", "-Root", str(tool_dir)],
             base,
             env,
         )
@@ -499,7 +499,7 @@ class CrewTests(unittest.TestCase):
         # 5. review (codex)
         r_pr1 = _run_pwsh(
             TASK_PS1,
-            ["prompt", "-Task", "T01", "-Template", "codex-review", "-Name", "r1-review", "-Root", str(tool_dir)],
+            ["prompt", "-Task", "T01", "-Template", "review", "-Name", "r1-review", "-Root", str(tool_dir)],
             base,
             env,
         )
@@ -531,7 +531,7 @@ class CrewTests(unittest.TestCase):
                 "-Task",
                 "T01",
                 "-Template",
-                "agy-fix",
+                "fix",
                 "-Name",
                 "r2-fix",
                 "-Round",
@@ -570,7 +570,7 @@ class CrewTests(unittest.TestCase):
                 "-Task",
                 "T01",
                 "-Template",
-                "codex-rereview",
+                "rereview",
                 "-Name",
                 "r2-rereview",
                 "-Round",
@@ -646,7 +646,7 @@ class CrewTests(unittest.TestCase):
         task_dir = tool_dir / "tasks" / "T01"
         card = task_dir / "card.md"
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
-        self.assertEqual(task("prompt", "-Template", "agy-dev", "-Name", "r1-dev").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "dev", "-Name", "r1-dev").returncode, 0)
 
         # 首次派开发：worker-start，工作树路径写正斜杠，dispatch id 记进 state.json
         r = task("dispatch", "-Runner", "agy", "-Name", "r1-dev")
@@ -689,7 +689,7 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
 
         # 审查：报告取 transcript 里时间最晚的 assistant 文本，读结论行，只读检查
-        self.assertEqual(task("prompt", "-Template", "codex-review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         r = task("dispatch", "-Runner", "codex", "-Name", "r1-review")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--agent codex", calls()[-1])
@@ -762,7 +762,7 @@ class CrewTests(unittest.TestCase):
         task_dir = tool_dir / "tasks" / "T01"
         card = task_dir / "card.md"
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
-        self.assertEqual(task("prompt", "-Template", "agy-dev", "-Name", "r1-dev").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "dev", "-Name", "r1-dev").returncode, 0)
 
         # codex 当开发：派发带上固定的模型和推理强度，按任务卡范围检查（不是只读检查）
         r = task("dispatch", "-Runner", "codex", "-Role", "dev", "-Name", "r1-dev")
@@ -798,7 +798,7 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
 
         # agy 当审查：只带模型（配置里没有 agy 的推理强度），读 worker_done 正文最后一行的结论，只读检查
-        self.assertEqual(task("prompt", "-Template", "codex-review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         r = task("dispatch", "-Runner", "agy", "-Role", "review", "-Name", "r1-review")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--agent antigravity", calls()[-1])

@@ -1,4 +1,4 @@
-<!-- 主控用，只用于 L3 里程碑：规格和全部任务卡写好后，复制成 tasks\<里程碑>\critique-prompt.md，把 <…> 换成实际内容，不适用的行删掉。里程碑没有 state.json，不经过 task.ps1 prompt，跑法见手册第 6 节。只挑刺一次。 -->
+<!-- 主控用，只用于 L3 里程碑：规格和全部任务卡写好后，复制成 tasks\<里程碑>\critique-prompt.md，把 <…> 换成实际内容，不适用的行删掉。里程碑没有 state.json，不经过 task.ps1 prompt，跑法见 references\templates.md 的「方案挑刺」。只挑刺一次。 -->
 
 你是 <项目> 的方案复核者，只读。请复核里程碑 <里程碑> 的规格和任务卡，只报会改变结果的问题。
 

@@ -13,16 +13,16 @@
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里同一执行器的会话；跑完自动 `check` |
 | `dispatch` | 用 Orca 派发，代替 `run`：首次 `worker-start`（带上 `oil-delegate\config.json` 固定的 `--model`、`--effort`），`-Resume` 对同一执行器上一次的 dispatch 用 `send` 续接；dispatch id 和角色记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
 | `collect` | Orca 送来 `worker_done` 后运行：报告原文存进 `logs\<名>.md`；审查角色读结论、用只读模式 `check`，开发角色按任务卡范围 `check`；还没交回时打印 `COLLECT_PENDING` |
-
-- **角色：** `run`、`dispatch` 可加 `-Role dev|review`。dev 写、按任务卡范围检查；review 只读、要求最后一行是结论。不加时沿用 agy=dev、codex=review。同一任务里一个执行器只担一个角色，因为会话按执行器续接。
 | `check` | 检查本轮的改动，见下 |
 | `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，只查主分支、HEAD 和分支 |
 | `squash` | 留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
 
+- **角色：** `run`、`dispatch` 可加 `-Role dev|review`。dev 写、按任务卡范围检查；review 只读、要求最后一行是结论。不加时沿用 agy=dev、codex=review。同一任务里一个执行器只担一个角色，因为会话按执行器续接。
 - **输出：** 每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错（2026-12-05 前会被悄悄丢掉）。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD` 自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 ## 项目配置（`crew.json`）
 
@@ -67,11 +67,15 @@ pwsh -NoProfile -File <oil-crew>\scripts\init.ps1 -Root <工具目录> -Repo <�
   1. 把旧用例和新用例里的断言行各自排序；
   2. 用 `comm` 比，确认旧的一条不少；
   3. 用 `snapshot -Force` 提交；
-  4. 在报告里写明新旧用例名的对应关系。
+  4. 在 `status.md` 里写明新旧用例名的对应关系。
 - 主控每轮还要补查项目特有的卫生（写在项目的 `AGENTS.md` 里）。
 - 审查提示词里写明"这些主控已经查过"，审查就能把时间花在需要判断的地方。
 
-## `run-delegate.ps1`：超时守护
+## 回退：没有 Orca 时用 `run`
+
+Orca 不可用时，`task.ps1 run` 经 `run-delegate.ps1` 调 oil-delegate，一条命令做完派发、等待和检查；方案挑刺、架构审查这类卡流程外的只读运行，直接用 `run-delegate.ps1 -Mode read`，再用 `parse_run.py` 判结论。
+
+### `run-delegate.ps1`：超时守护
 
 oil-delegate 在 Windows 上超时后只杀它的直接子进程，所以外面加了一层守护（默认 60 分钟）。超时后：
 1. 结束整棵进程树；
@@ -84,7 +88,7 @@ oil-delegate 在 Windows 上超时后只杀它的直接子进程，所以外面�
 - 长中文提示词逐个参数交给 .NET 转义，不经过 PowerShell 拼接。
 - 传入 `-Root <工具目录>`（默认当前目录）：从 `<工具目录>\crew.json` 读 `python` 路径，并将 `--home` 设为 `<工具目录>\oil-delegate`。
 
-## `parse_run.py`：一次运行的结论
+### `parse_run.py`：一次运行的结论
 
 从 `<工具目录>\oil-delegate\config.json`（可通过 `--config` 指定，默认当前目录下的 `oil-delegate\config.json`）读取 `runner_models`、`runner_efforts` 作为固定值，最后一行是结论，写进 `checks\<名>.run.txt`：
 
@@ -99,7 +103,7 @@ oil-delegate 在 Windows 上超时后只杀它的直接子进程，所以外面�
 
 - agy 启动时要先拉模型列表，网络慢时会超时，随后报"认不出模型"（`is not recognized as a known model`），其实模型名没错。这发生在开工之前，可以直接重试。
 
-## 运行记录
+### 运行记录
 
 oil-delegate 的 home 在工具目录的 `oil-delegate\`：`config.json` 固定执行器、角色和模型；每次运行在 `runs\<时间戳>\` 留下提示词、原始事件流、stderr、`output.md` 和 `result.json`，永不自动删除。结果以运行记录为准。
 
