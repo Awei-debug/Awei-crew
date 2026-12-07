@@ -39,6 +39,7 @@
 - 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，transcript 里能看到上一轮。终端已被 Orca 释放（worker 退出）后也一样：2026-12-04 Campus Map Lab B0-1 返修时，codex 没有新建会话文件，返修提示词追加进第一轮的 `~\.codex\sessions\...\rollout-*.jsonl`。
 - 首审开新的审查 worker（不加 `-Resume`），不复用开发的。
 - 同一里程碑的后续卡，开发续接上一张卡的会话：`dispatch -ResumeFrom <上一张卡>`，从那张卡的 `state.json` 取同一执行器最后的 dispatch id（含它返修时的 follow_up）。审查不用它：每张卡首审开新会话。
+- **主控上下文压缩或换了会话后，** 派发会被拒（`consumer_fenced: worker-start needs the coordinator bound to the Run`）：新会话没绑定 Run。用 `ORCA orchestration run-use --id <run>` 重新绑定（run 号在之前的回执里，`run-current` 为空就是没绑），再用 `request-show --request <回执里的请求 id>` 确认被拒的那次没有生效。`dispatch` 不让同名回执重来，把失败的回执改名留下再重派（2026-12-07 Campus Map Lab B3-F3 r2-fix 实测）。
 - 续接的 worker 起初停在上一张卡的工作树里，但能改新工作树里的文件（2026-12-05 Campus Map Lab B1-2、B1-3 实测：codex 续接后改动都落在新工作树，旧工作树无改动）。提示词里写明新工作树的绝对路径、让它先 cd 过去；`collect` 后顺手看一眼旧工作树的 `git status`。
 
 ### 找回别的会话开的 Agent
