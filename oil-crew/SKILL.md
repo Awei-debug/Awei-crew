@@ -57,6 +57,7 @@ metadata:
 | 选人、换人、接入新 Agent | `references/agents.md`，要比模型时再读 `references/model-profiles.md` |
 | 里程碑架构审查 | `references/workflow.md` 的「里程碑架构审查」 |
 | 用 Orca 派活 | `references/orca.md` |
+| 有冻结原型的界面任务（还原、视觉审查） | `references/ui-fidelity.md` |
 
 只读当前阶段需要的那一份。
 
