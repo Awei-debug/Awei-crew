@@ -57,7 +57,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 
 | 步骤 | 命令 | 主控要做的 |
 |---|---|---|
-| 开工 | `start`，填好 `card.md`，再 `test -Name base` | 记下基线测试结果 |
+| 开工 | `start`，填好 `card.md`，再 `test -Name base` | 记下基线测试结果。串行时 base 的树就是上一张卡最后一轮测过的树（`squash` 核对过树不变、刚快进合并），可以不另跑，在 `status.md` 记一行理由 |
 | 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
 | 测试 | `test -Name r1` | 看汇总，也看每项的用时。超时类失败先做 A/B：把失败的文件单独跑。单独跑能过，就是 CPU 争用，重跑门禁，两次结果都写进 `status.md`；不调大超时，也不当回归交返修 |
 | 快照 | `snapshot -Name r1` | |
