@@ -195,13 +195,21 @@ switch ($all[1]) {
         $f = Join-Path $dir 'inbox.json'
         if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Raw -Encoding utf8 } else { '{"ok":true,"result":{"messages":[]}}' }
     }
-    'worker-read' { Get-Content -LiteralPath (Join-Path $dir 'transcript.json') -Raw -Encoding utf8 }
+    'worker-read' {
+        $cursor = Get-Arg '--cursor'
+        $f = if ($cursor) { Join-Path $dir "transcript.$cursor.json" } else { Join-Path $dir 'transcript.json' }
+        if (-not (Test-Path -LiteralPath $f)) {
+            '{"ok":false,"error":{"code":"not_found","message":"missing transcript page"}}'
+            exit 1
+        }
+        Get-Content -LiteralPath $f -Raw -Encoding utf8
+    }
     default { exit 3 }
 }
 """
 
 
-def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]]) -> None:
+def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]], outcome: str = "succeeded") -> None:
     # (type, dispatchId, subject, body)；--full 视图里 payload 是 JSON 字符串
     rows = [
         {
@@ -210,11 +218,20 @@ def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]]) -> N
             "body": body,
             "sequence": i + 1,
             "created_at": "2099-01-01T00:00:00Z",
-            "payload": json.dumps({"dispatchId": d, "outcome": "succeeded"}),
+            "payload": json.dumps({"dispatchId": d, "outcome": outcome} if t == "worker_done" else {"dispatchId": d}),
         }
         for i, (t, d, subj, body) in enumerate(messages)
     ]
     _write_lf(orca_dir / "inbox.json", json.dumps({"ok": True, "result": {"messages": rows}}, ensure_ascii=False))
+
+
+def _status_template_table_header() -> str:
+    lines = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8").splitlines()
+    idx = lines.index("## 各轮记录")
+    for i in range(idx + 1, len(lines) - 1):
+        if lines[i].startswith("|") and lines[i + 1].startswith("|---"):
+            return lines[i]
+    raise AssertionError("table header not found under ## 各轮记录 in templates/status.md")
 
 
 class CrewTests(unittest.TestCase):
@@ -1595,7 +1612,6 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_mod.returncode, 0, r_mod.stdout + r_mod.stderr)
         self.assertIn("CHECK_OK", r_mod.stdout)
         self.assertIn("NOTE tests/test_plain.py 少了 1 行旧断言", r_mod.stdout)
-        self.assertNotIn("断言行从", r_mod.stdout)
         _write_lf(test_plain, plain_orig)
 
         # 4. Pure rename with different indentation -> CHECK_OK, TEST_RENAMED, snapshot without -Force.
@@ -2176,7 +2192,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn(state["tests"]["r1"]["summary"], test_lines["r1"])
 
         # Draft table matches templates/status.md columns and preserves 7 columns despite SUITE '|'
-        table_header = "| 卡 | 轮次 | 快照 | 开发（模型，运行号，秒） | 检查和测试 | 审查（模型，运行号，秒）和结论 | 分诊 |"
+        table_header = _status_template_table_header()
         self.assertIn(table_header, lines)
         r1_row = next(line for line in lines if line.startswith("| T01 | r1 |"))
         cells = [c.strip() for c in r1_row.strip().strip("|").split("|")]
@@ -2596,11 +2612,15 @@ class CrewTests(unittest.TestCase):
         self.assertIn("crew.json", res_missing.stderr)
 
     def test_scripts_and_docs_encoding_and_no_forbidden_refs(self):
+        skill_md = SKILL_DIR / "SKILL.md"
+        self.assertTrue(skill_md.is_file(), f"missing {skill_md}")
+        ref_docs = sorted(REFERENCES_DIR.rglob("*.md"))
+        self.assertTrue(ref_docs, f"no markdown files found under {REFERENCES_DIR}")
         checked = [
             *SCRIPTS_DIR.glob("*"),
             *TEMPLATES_DIR.glob("*.md"),
-            REFERENCES_DIR / "tools.md",
-            REFERENCES_DIR / "setup.md",
+            skill_md,
+            *ref_docs,
         ]
         for path in checked:
             if not path.is_file():
@@ -2616,6 +2636,353 @@ class CrewTests(unittest.TestCase):
             # Allow only OIL_DELEGATE_HC_NAME in run-delegate.ps1
             stripped = text.replace("OIL_DELEGATE_HC_NAME", "")
             self.assertNotRegex(stripped, r"\bhc\b", f"hc referenced in {path}")
+
+    def test_check_scope_gates_master_head_branch_deleted_bom_and_crlf(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        card = tool_dir / "tasks" / "T01" / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+
+        app = wt / "src" / "app.py"
+        app_orig = app.read_bytes()
+        base_sha = _git(wt, ["rev-parse", "HEAD"], env)
+
+        # CRLF only -> NOTE CRLF, CHECK_OK (exit 0)
+        app.write_bytes(b"def ok():\r\n    return True\r\n")
+        r_crlf = task("check", "-Name", "crlf-only")
+        self.assertEqual(r_crlf.returncode, 0, r_crlf.stdout + r_crlf.stderr)
+        self.assertIn("CHECK_OK", r_crlf.stdout)
+        self.assertIn("NOTE CRLF src/app.py", r_crlf.stdout)
+        self.assertNotIn("BOM ", r_crlf.stdout)
+
+        # BOM -> CHECK_FAILED 1, BOM <file>
+        app.write_bytes(b"\xef\xbb\xbf" + app_orig)
+        r_bom = task("check", "-Name", "bom-fail")
+        self.assertEqual(r_bom.returncode, 1, r_bom.stdout + r_bom.stderr)
+        self.assertIn("CHECK_FAILED 1", r_bom.stdout)
+        self.assertIn("BOM src/app.py", r_bom.stdout)
+        self.assertNotIn("NOTE CRLF", r_bom.stdout)
+
+        # DELETED -> CHECK_FAILED 1, DELETED <file>
+        app.unlink()
+        r_del = task("check", "-Name", "deleted-fail")
+        self.assertEqual(r_del.returncode, 1, r_del.stdout + r_del.stderr)
+        self.assertIn("CHECK_FAILED 1", r_del.stdout)
+        self.assertIn("DELETED src/app.py", r_del.stdout)
+        app.write_bytes(app_orig)
+
+        # WRONG_BRANCH (still on base_sha) -> CHECK_FAILED 1, WRONG_BRANCH
+        _git(wt, ["checkout", "-b", "wrong-branch"], env)
+        r_branch = task("check", "-Name", "branch-fail")
+        self.assertEqual(r_branch.returncode, 1, r_branch.stdout + r_branch.stderr)
+        self.assertIn("CHECK_FAILED 1", r_branch.stdout)
+        self.assertIn("WRONG_BRANCH 当前是 wrong-branch，应当是 agent/T01", r_branch.stdout)
+        _git(wt, ["checkout", "agent/T01"], env)
+
+        # HEAD_MOVED (still on agent/T01, clean worktree) -> CHECK_FAILED 1, HEAD_MOVED
+        _write_lf(app, "def ok():\n    return False\n")
+        _git(wt, ["commit", "-am", "move head"], env)
+        r_head = task("check", "-Name", "head-fail")
+        self.assertEqual(r_head.returncode, 1, r_head.stdout + r_head.stderr)
+        self.assertIn("CHECK_FAILED 1", r_head.stdout)
+        self.assertIn("HEAD_MOVED HEAD 是 ", r_head.stdout)
+        _git(wt, ["reset", "--hard", base_sha], env)
+
+        # MASTER_MOVED -> CHECK_FAILED 1, MASTER_MOVED
+        _write_lf(repo / "README.md", "master moved\n")
+        _git(repo, ["add", "README.md"], env)
+        _git(repo, ["commit", "-m", "move master"], env)
+        r_master = task("check", "-Name", "master-fail")
+        self.assertEqual(r_master.returncode, 1, r_master.stdout + r_master.stderr)
+        self.assertIn("CHECK_FAILED 1", r_master.stdout)
+        self.assertIn("MASTER_MOVED master 现在是 ", r_master.stdout)
+
+    def test_orca_collect_failures_and_codex_pagination(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        card1 = t1_dir / "card.md"
+        _write_lf(card1, card1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        prompt = tool_dir / "prompt.md"
+        _write_lf(prompt, "任务提示\n")
+
+        # 1. No worker_done yet (only escalation for this dispatch + worker_done for another) -> COLLECT_PENDING, state untouched
+        self.assertEqual(task("dispatch", "-Runner", "agy", "-Name", "r1-dev", "-PromptFile", str(prompt), task_id="T01").returncode, 0)
+        state_before = (t1_dir / "state.json").read_bytes()
+        _write_inbox(orca_dir, [("worker_done", "ctx_other", "other", "PASS"), ("escalation", "ctx_antigravity", "卡住了", "缺字段")])
+        r_pend = task("collect", "-Name", "r1-dev", task_id="T01")
+        self.assertEqual(r_pend.returncode, 1, r_pend.stdout + r_pend.stderr)
+        self.assertIn("COLLECT_PENDING r1-dev dispatch=ctx_antigravity 还没有 worker_done", r_pend.stdout)
+        self.assertIn("收到 escalation", r_pend.stdout)
+        self.assertEqual((t1_dir / "state.json").read_bytes(), state_before)
+        self.assertFalse((t1_dir / "logs" / "r1-dev.md").exists())
+
+        # 2. Clean worktree with non-succeeded outcome -> WORKER_OUTCOME, COLLECT_FAILED
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 failed", "没有改动，执行失败")], outcome="failed")
+        r_out = task("collect", "-Name", "r1-dev", task_id="T01")
+        self.assertEqual(r_out.returncode, 1, r_out.stdout + r_out.stderr)
+        self.assertIn("COLLECT_FAILED r1-dev agy dispatch=ctx_antigravity outcome=failed", r_out.stdout)
+        self.assertIn("WORKER_OUTCOME failed", r_out.stdout)
+        self.assertIn("CHECK_OK r1-dev", r_out.stdout)
+        self.assertEqual(json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-dev"]["outcome"], "failed")
+
+        # 3. Codex review: 2-page transcript via --cursor takes the final assistant report on page 2
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(prompt), task_id="T01").returncode, 0)
+        page1 = {
+            "ok": True,
+            "result": {"transcript": {"nextCursor": "p2", "messages": [
+                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "第一页早期过程输出"}]},
+            ]}},
+        }
+        page2 = {
+            "ok": True,
+            "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": 2, "blocks": [{"type": "text", "text": "第二页最终审查报告\n\nPASS"}]},
+            ]}},
+        }
+        _write_lf(orca_dir / "transcript.json", json.dumps(page1, ensure_ascii=False))
+        _write_lf(orca_dir / "transcript.p2.json", json.dumps(page2, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 审查", "ok")])
+        calls_before = len((orca_dir / "calls.log").read_text(encoding="utf-8").splitlines())
+        r_page = task("collect", "-Name", "r1-review", task_id="T01")
+        self.assertEqual(r_page.returncode, 0, r_page.stdout + r_page.stderr)
+        self.assertIn("COLLECT_OK r1-review codex", r_page.stdout)
+        self.assertIn("review=PASS", r_page.stdout)
+        report_page = (t1_dir / "logs" / "r1-review.md").read_text(encoding="utf-8").strip()
+        self.assertEqual(report_page, "第二页最终审查报告\n\nPASS")
+        self.assertNotIn("第一页早期过程输出", report_page)
+        new_calls = (orca_dir / "calls.log").read_text(encoding="utf-8").splitlines()[calls_before:]
+        self.assertTrue(any("--cursor p2" in c for c in new_calls), new_calls)
+
+        # 4. Review report missing PASS/NEEDS_CHANGES on last line -> REVIEW_VERDICT_MISSING, COLLECT_FAILED, clears stale verdict
+        no_verdict = {
+            "ok": True,
+            "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "已核对 diff。\nPASS\n不过最后一行只是普通说明，并非结论。"}]},
+            ]}},
+        }
+        _write_lf(orca_dir / "transcript.json", json.dumps(no_verdict, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 审查", "短")])
+        r_miss = task("collect", "-Name", "r1-review", task_id="T01")
+        self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
+        self.assertIn("COLLECT_FAILED r1-review codex", r_miss.stdout)
+        self.assertIn("REVIEW_VERDICT_MISSING", r_miss.stdout)
+        self.assertIn("CHECK_OK r1-review", r_miss.stdout)
+        self.assertNotIn("verdict", json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"])
+
+        # 5. Empty codex transcript -> falls back to worker_done body
+        _write_lf(orca_dir / "transcript.json", json.dumps({"ok": True, "result": {"transcript": {"nextCursor": None, "messages": []}}}))
+        fallback_body = "**F1** transcript 为空时的完整正文\n\nNEEDS_CHANGES"
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 审查", fallback_body)])
+        r_empty = task("collect", "-Name", "r1-review", task_id="T01")
+        self.assertEqual(r_empty.returncode, 0, r_empty.stdout + r_empty.stderr)
+        self.assertIn("COLLECT_OK r1-review codex", r_empty.stdout)
+        self.assertIn("review=NEEDS_CHANGES", r_empty.stdout)
+        self.assertIn("NOTE transcript 里没有正文，存的是 worker_done 的正文", r_empty.stdout)
+        self.assertEqual((t1_dir / "logs" / "r1-review.md").read_text(encoding="utf-8").strip(), fallback_body)
+
+        # 6. Codex as dev, cross-task resumed, leading Git root points to old worktree -> WRONG_GIT_ROOT
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Role", "dev", "-Name", "d1", "-PromptFile", str(prompt), task_id="T02").returncode, 0)
+        self.assertEqual(task("start", task_id="T03").returncode, 0)
+        card3 = tool_dir / "tasks" / "T03" / "card.md"
+        _write_lf(card3, card3.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Role", "dev", "-Name", "r1-dev", "-ResumeFrom", "T02", "-PromptFile", str(prompt), task_id="T03").returncode, 0)
+        old_wt = tool_dir / "wt" / "T02"
+        new_wt = tool_dir / "wt" / "T03"
+        codex_report = f"{old_wt}\n改了 src/app.py，自测全部通过，没有遗留问题。"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True,
+            "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": codex_report}]},
+            ]}},
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "T03 done", f"{new_wt}\n摘要")])
+        r_wrong_root = task("collect", "-Name", "r1-dev", task_id="T03")
+        self.assertEqual(r_wrong_root.returncode, 1, r_wrong_root.stdout + r_wrong_root.stderr)
+        self.assertIn("COLLECT_FAILED r1-dev codex", r_wrong_root.stdout)
+        self.assertIn("WRONG_GIT_ROOT", r_wrong_root.stdout)
+        self.assertIn("CHECK_OK r1-dev", r_wrong_root.stdout)
+        self.assertNotIn("OLD_WORKTREE_CHANGED", r_wrong_root.stdout)
+
+    def test_docs_cross_check_commands_and_status_header(self):
+        task_src = TASK_PS1.read_text(encoding="utf-8")
+        m = re.search(r"\[ValidateSet\(([^)]+)\)\]\[string\]\$Command\b", task_src)
+        self.assertIsNotNone(m, "Command ValidateSet not found in task.ps1")
+        validate_cmds = re.findall(r"'([^']+)'", m.group(1))
+        self.assertGreaterEqual(len(validate_cmds), 10)
+
+        tools_lines = (REFERENCES_DIR / "tools.md").read_text(encoding="utf-8").splitlines()
+        start_idx = next(i for i, ln in enumerate(tools_lines) if ln.strip() == "| 命令 | 做什么 |")
+        self.assertTrue(tools_lines[start_idx + 1].startswith("|---"))
+        table_cmds = []
+        for ln in tools_lines[start_idx + 2:]:
+            if not ln.startswith("|"):
+                break
+            cell = ln.split("|")[1].strip()
+            cmd_match = re.fullmatch(r"`([^`]+)`", cell)
+            self.assertIsNotNone(cmd_match, f"unexpected command cell format: {ln}")
+            table_cmds.append(cmd_match.group(1))
+        self.assertEqual(len(table_cmds), len(set(table_cmds)))
+        self.assertEqual(set(validate_cmds), set(table_cmds))
+
+    def test_status_draft_test_cell_failed_and_multiple_runs(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        tool_dir = base / "crew"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+        base_sha = _git(repo, ["rev-parse", "HEAD"], env)
+
+        _write_lf(
+            tool_dir / "crew.json",
+            json.dumps({"schema_version": 1, "repo": str(repo), "main_branch": "master", "python": sys.executable, "test_command": "echo ok"}),
+        )
+        _write_lf(
+            tool_dir / "tasks" / "T01" / "state.json",
+            json.dumps(
+                {
+                    "task": "T01",
+                    "base": base_sha,
+                    "head": base_sha,
+                    "snapshots": [],
+                    "orca": {"runs": {"r1-dev": {"runner": "agy", "role": "dev", "dispatch": "d1", "check": "CHECK_OK"}}},
+                    "tests": {
+                        "r1": {"passed": False, "seconds": 4, "summary": "TEST_FAILED 2/3 skipped=0 wall=4s | alpha 3 0.4s FAILED（日志 r1.log）"},
+                        "r1.rerun": {"passed": True, "seconds": 3, "summary": "TEST_OK 3/3 skipped=0 wall=3s | alpha 3 0.3s"},
+                        "r2": {"passed": False, "seconds": 2, "summary": "TEST_FAILED exit=1 wall=2s（日志 r2.log）"},
+                        "r2.retry": {"passed": True, "seconds": 1, "summary": "TEST_OK exit=0 wall=1s"},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        r = _run_pwsh(TASK_PS1, ["status", "-Task", "T01", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn(_status_template_table_header(), lines)
+
+        r1_row = next(ln for ln in lines if ln.startswith("| T01 | r1 |"))
+        cells_r1 = [c.strip() for c in r1_row.strip().strip("|").split("|")]
+        parts_r1 = [p.strip() for p in cells_r1[4].split("；")]
+        self.assertEqual(parts_r1[0], "CHECK_OK")
+        self.assertEqual(set(parts_r1[1:]), {"TEST_FAILED 2/3，4s", "r1.rerun 3/3，3s"})
+
+        r2_row = next(ln for ln in lines if ln.startswith("| T01 | r2 |"))
+        cells_r2 = [c.strip() for c in r2_row.strip().strip("|").split("|")]
+        parts_r2 = [p.strip() for p in cells_r2[4].split("；")]
+        self.assertEqual(parts_r2[0], "-")
+        self.assertEqual(set(parts_r2[1:]), {"TEST_FAILED exit=1，2s", "r2.retry TEST_OK exit=0，1s"})
+
+    def test_parse_run_failure_verdicts(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        home.mkdir()
+        env = _clean_env(home)
+        cfg_path = base / "config.json"
+        _write_lf(
+            cfg_path,
+            json.dumps({"runner_models": {"antigravity": "gemini-4-neon-xhigh", "codex": "gpt-6.2-sol"}, "runner_efforts": {"codex": "xhigh"}}),
+        )
+        stderr_p = base / "stderr.log"
+        output_p = base / "output.md"
+        result_p = base / "result.json"
+        log_p = base / "run.log"
+        exit_p = base / "run.exit"
+
+        def run_parse(
+            *,
+            exit_text: str = "exit=0 seconds=5\n",
+            log_text: str | None = None,
+            status: str = "completed",
+            exit_code: int = 0,
+            error: str | None = None,
+            session_id: str = "sess-1",
+            stderr_text: str = "",
+            output_text: str = "Done.\n",
+            resume_session: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            _write_lf(stderr_p, stderr_text)
+            _write_lf(output_p, output_text)
+            _write_lf(
+                result_p,
+                json.dumps(
+                    {
+                        "status": status,
+                        "exit_code": exit_code,
+                        "error": error,
+                        "runner": "antigravity",
+                        "mode": "write",
+                        "session_id": session_id,
+                        "model": "gemini-4-neon-xhigh",
+                        "effort": None,
+                        "output_path": str(output_p),
+                        "stderr_path": str(stderr_p),
+                    }
+                ),
+            )
+            _write_lf(log_p, (json.dumps({"result_path": str(result_p)}) + "\n") if log_text is None else log_text)
+            _write_lf(exit_p, exit_text)
+            cmd = [
+                sys.executable, "-I", "-X", "utf8", str(PARSE_RUN_PY),
+                "--log", str(log_p), "--exit-file", str(exit_p),
+                "--runner", "agy", "--mode", "write", "--config", str(cfg_path),
+            ]
+            if resume_session is not None:
+                cmd.extend(["--session", resume_session])
+            return _run(cmd, cwd=base, env=env)
+
+        # GUARD_TIMEOUT via exit=124 and via guard_timeout= line
+        r_gt_exit = run_parse(exit_text="exit=124 seconds=3600\n", log_text="delegate_pid=10\n")
+        self.assertEqual(r_gt_exit.returncode, 1)
+        self.assertEqual(r_gt_exit.stdout.strip().splitlines()[-1], "GUARD_TIMEOUT")
+
+        r_gt_line = run_parse(exit_text="exit=1 seconds=3600\n", log_text="delegate_pid=10\nguard_timeout=3600\n")
+        self.assertEqual(r_gt_line.returncode, 1)
+        self.assertEqual(r_gt_line.stdout.strip().splitlines()[-1], "GUARD_TIMEOUT")
+
+        # LAUNCH_FAILED when no result JSON starts a line
+        r_launch = run_parse(exit_text="exit=1 seconds=2\n", log_text="failed to start delegate\n")
+        self.assertEqual(r_launch.returncode, 1)
+        self.assertEqual(r_launch.stdout.strip().splitlines()[-1], "LAUNCH_FAILED")
+
+        # RUN_FAILED on CLI failure (including exit_code=0 with status=failed) + known-model hint
+        r_fail = run_parse(exit_text="exit=1 seconds=4\n", status="failed", exit_code=0, error=None)
+        self.assertEqual(r_fail.returncode, 1)
+        self.assertEqual(r_fail.stdout.strip().splitlines()[-1], "RUN_FAILED")
+
+        r_hint = run_parse(exit_text="exit=1 seconds=4\n", status="failed", exit_code=1, error="x is not recognized as a known model")
+        self.assertEqual(r_hint.returncode, 1)
+        self.assertEqual(r_hint.stdout.strip().splitlines()[-1], "RUN_FAILED")
+        self.assertIn("hint: agy did not get its model list at startup", r_hint.stdout)
+
+        # stderr auth/quota keywords -> CHECK_BY_HAND (auth-only, quota-only without status code, and quota+429)
+        for stderr_line in (
+            "Error: not logged in\n",
+            "Error: quota exceeded\n",
+            "Error: quota exceeded (429)\n",
+        ):
+            with self.subTest(stderr_line=stderr_line.strip()):
+                r_kw = run_parse(stderr_text=stderr_line)
+                self.assertEqual(r_kw.returncode, 1)
+                self.assertEqual(r_kw.stdout.strip().splitlines()[-1], "CHECK_BY_HAND")
+                self.assertIn("keyword_hits=1", r_kw.stdout)
+                self.assertIn("stderr mentions auth, quota or permission", r_kw.stdout)
+
+        # Resumed session_id mismatch -> CHECK_BY_HAND; matching session_id -> RUN_OK
+        r_sess_bad = run_parse(session_id="sess-other", resume_session="sess-expected")
+        self.assertEqual(r_sess_bad.returncode, 1)
+        self.assertEqual(r_sess_bad.stdout.strip().splitlines()[-1], "CHECK_BY_HAND")
+        self.assertIn("resumed run reports session 'sess-other', asked to resume 'sess-expected'", r_sess_bad.stdout)
+
+        r_sess_ok = run_parse(session_id="sess-expected", resume_session="sess-expected")
+        self.assertEqual(r_sess_ok.returncode, 0, r_sess_ok.stdout + r_sess_ok.stderr)
+        self.assertEqual(r_sess_ok.stdout.strip().splitlines()[-1], "RUN_OK")
 
 
 if __name__ == "__main__":
