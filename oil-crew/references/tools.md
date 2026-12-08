@@ -11,17 +11,17 @@
 | `start` | 从配置的主分支建分支 `agent/<任务号>` 和工作树 `wt\<任务号>`，记下基线，把任务卡模板复制成 `card.md` |
 | `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符 |
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里同一执行器的会话；跑完自动 `check` |
-| `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。派发记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
+| `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。最终模型不能为空（缺固定配置且未传 `-Model`，或来源记录模型为空时拒绝），派发记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
 | `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。结果（`ended`、`seconds`、`outcome`、审查的 `verdict`、`check`）写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回 |
 | `check` | 检查本轮的改动，见下 |
 | `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时，结果写回 `state.json` 的 `tests[<名>]` |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，门禁只查主分支、HEAD 和分支，测试改名照常记下 |
-| `squash` | 留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
-| `status` | 只读打印卡摘要（base/head/squashed、主分支、工作树、未提交改动）、派发与测试明细（兼容老文件）及 `status.md`「各轮记录」草稿；不调 Orca、不写文件 |
+| `squash` | 校验提交说明格式（多行时第二行须为空行），留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
+| `status` | 只读打印卡摘要（base/head/squashed、主分支含未动/已动/已合并、工作树、未提交改动）、派发与测试明细（兼容老文件）及 `status.md`「各轮记录」草稿（含非 `succeeded` 的 `outcome`）；不调 Orca、不写文件 |
 
 - `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
-- `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值，仅当次生效。`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时两个参数只参与来源比对。`run` 传这两个参数会报错。
-- `orca.runs[<名>]` 总会记录 `model` 和 `effort`，缺省值记空串。续接时沿用来源记录里的值，并用 `resumed_from` 记来源卡号。跨卡时用 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。跨卡发出的正文存 `logs\<名>.sent.md`。
+- `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`、`-ResumeFrom <任务号>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值（固定强度转成小写再比较、记录），最终模型不能为空；`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时 `-Model` 和 `-Effort` 只参与来源比对。`run` 等其他命令传这三个参数会报错。
+- `orca.runs[<名>]` 总会记录 `model` 和 `effort`：`model` 一定有值（更早的旧记录里可能是空串），`effort` 没有固定值也没传时记空串。续接时沿用来源记录里的值，并用 `resumed_from` 记来源卡号。跨卡时用 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。跨卡发出的正文存 `logs\<名>.sent.md`。
 - **输出：** 除 `status` 外，每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。

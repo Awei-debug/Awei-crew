@@ -2984,6 +2984,326 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_sess_ok.returncode, 0, r_sess_ok.stdout + r_sess_ok.stderr)
         self.assertEqual(r_sess_ok.stdout.strip().splitlines()[-1], "RUN_OK")
 
+    def test_prompt_single_pass_and_validation_errors(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        env = _clean_env(base / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        crew_path = tool_dir / "crew.json"
+        crew = json.loads(crew_path.read_text(encoding="utf-8"))
+        crew["rules"] = "先读 `{{WT}}\\AGENTS.md`，保留字面量 {{RULES_LITERAL}}"
+        _write_lf(crew_path, json.dumps(crew, ensure_ascii=False, indent=2))
+
+        card_path = t1_dir / "card.md"
+        card_literal = (
+            "# T01\n\n"
+            "字面量：{{WT}} {{CARD}} {{ITEMS}} {{RENAMED_TESTS}} {{CARD_UNKNOWN}} $1\n\n"
+            "```allow\nsrc/*\n```\n"
+        )
+        _write_lf(card_path, card_literal)
+
+        # Single-pass replacement on dev: expands {{WT}} in rules, preserves literals in rules/card/-Extra verbatim.
+        extra_literal = "补充 {{EXTRA}} {{CARD}} {{ITEMS}} {{EXTRA_UNKNOWN}} $1"
+        r_dev = task("prompt", "-Template", "dev", "-Name", "r1-dev", "-Extra", extra_literal)
+        self.assertEqual(r_dev.returncode, 0, r_dev.stdout + r_dev.stderr)
+        dev_prompt = (t1_dir / "prompts" / "r1-dev.md").read_text(encoding="utf-8")
+        self.assertIn(f"先读 `{wt}\\AGENTS.md`，保留字面量 {{{{RULES_LITERAL}}}}", dev_prompt)
+        self.assertIn("字面量：{{WT}} {{CARD}} {{ITEMS}} {{RENAMED_TESTS}} {{CARD_UNKNOWN}} $1", dev_prompt)
+        self.assertIn(extra_literal, dev_prompt)
+        self.assertIn(f"工作树 `{wt}`（分支 `agent/T01`）", dev_prompt)
+
+        # Single-pass replacement on fix: preserves literals in fix items and -Extra verbatim.
+        items_path = t1_dir / "fix-r1-items.md"
+        items_literal = "- F1: 字面量 {{ITEMS}} {{HEAD}} {{CARD}} {{ITEMS_UNKNOWN}} $1\n"
+        _write_lf(items_path, items_literal)
+        r_fix = task(
+            "prompt", "-Template", "fix", "-Name", "r2-fix", "-Round", "2",
+            "-Items", str(items_path), "-Extra", extra_literal,
+        )
+        self.assertEqual(r_fix.returncode, 0, r_fix.stdout + r_fix.stderr)
+        fix_prompt = (t1_dir / "prompts" / "r2-fix.md").read_text(encoding="utf-8")
+        self.assertIn(items_literal.strip(), fix_prompt)
+        self.assertIn(extra_literal, fix_prompt)
+        self.assertIn("第 2 轮返修", fix_prompt)
+
+        # Single-pass replacement on review/rereview with renamed tests containing {{...}} and empty EXTRA/RENAMED_TESTS.
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        state["snapshots"] = [{"name": "r1", "sha": state["head"], "renamed": ["TEST_RENAMED tests/a.py：去掉 {{OLD_NAME}}"]}]
+        _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
+        r_rev = task("prompt", "-Template", "review", "-Name", "r1-review")
+        self.assertEqual(r_rev.returncode, 0, r_rev.stdout + r_rev.stderr)
+        rev_prompt = (t1_dir / "prompts" / "r1-review.md").read_text(encoding="utf-8")
+        self.assertIn("去掉 {{OLD_NAME}}", rev_prompt)
+
+        state["snapshots"].append({"name": "r2", "sha": state["head"]})
+        _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
+        r_rerv = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1")
+        self.assertEqual(r_rerv.returncode, 0, r_rerv.stdout + r_rerv.stderr)
+        rerv_prompt = (t1_dir / "prompts" / "r2-rereview.md").read_text(encoding="utf-8")
+        self.assertNotIn("TEST_RENAMED", rerv_prompt)
+        self.assertNotRegex(rerv_prompt, r"\{\{[A-Z_]+\}\}")
+
+        # 4 prompt validation errors:
+        # (a) unknown placeholder in template (isolated temp copy of skill templates)
+        temp_skill = base / "temp_skill"
+        (temp_skill / "scripts").mkdir(parents=True)
+        (temp_skill / "templates").mkdir(parents=True)
+        shutil.copy2(TASK_PS1, temp_skill / "scripts" / "task.ps1")
+        _write_lf(temp_skill / "templates" / "bad_tpl.md", "任务 {{TASK}} {{UNKNOWN_PLACEHOLDER}}\n")
+        r_unk = _run_pwsh(
+            temp_skill / "scripts" / "task.ps1",
+            ["prompt", "-Task", "T01", "-Template", "bad_tpl", "-Name", "e1", "-Root", str(tool_dir)],
+            base, env,
+        )
+        self.assertEqual(r_unk.returncode, 2, r_unk.stdout + r_unk.stderr)
+        self.assertIn("不认识的占位符：{{UNKNOWN_PLACEHOLDER}}", r_unk.stdout)
+
+        # (b) required placeholder missing value (-Round omitted for fix -> {{N}} empty)
+        r_missing_n = task("prompt", "-Template", "fix", "-Name", "e2", "-Items", str(items_path))
+        self.assertEqual(r_missing_n.returncode, 2, r_missing_n.stdout + r_missing_n.stderr)
+        self.assertIn("模板里的 {{N}} 没有给值", r_missing_n.stdout)
+
+        # (c) -Extra passed to template without {{EXTRA}}
+        r_no_extra = task("prompt", "-Template", "status", "-Name", "e3", "-Extra", "不应接受")
+        self.assertEqual(r_no_extra.returncode, 2, r_no_extra.stdout + r_no_extra.stderr)
+        self.assertIn("没有 {{EXTRA}} 占位", r_no_extra.stdout)
+
+        # (d) rendered prompt >= 30000 chars
+        r_too_long = task("prompt", "-Template", "dev", "-Name", "e4", "-Extra", "x" * 30000)
+        self.assertEqual(r_too_long.returncode, 2, r_too_long.stdout + r_too_long.stderr)
+        self.assertIn("超过 30000", r_too_long.stdout)
+
+    def test_dispatch_rejects_empty_or_corrupt_model_and_lowercases_effort(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        cfg_path = tool_dir / "oil-delegate" / "config.json"
+        crew_path = tool_dir / "crew.json"
+        calls_path = orca_dir / "calls.log"
+        prompt = tool_dir / "prompt.md"
+        _write_lf(prompt, "测试派发\n")
+
+        def calls_bytes() -> bytes:
+            return calls_path.read_bytes() if calls_path.exists() else b""
+
+        # 1. Missing config.json without -Model -> refused, Orca not called, state & receipt untouched
+        cfg_bytes = cfg_path.read_bytes()
+        cfg_path.unlink()
+        state_before = state_path.read_bytes()
+        calls_before = calls_bytes()
+        r_no_cfg = task("dispatch", "-Name", "no-cfg", "-PromptFile", str(prompt))
+        self.assertEqual(r_no_cfg.returncode, 2, r_no_cfg.stdout + r_no_cfg.stderr)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(calls_bytes(), calls_before)
+        self.assertFalse((t1_dir / "logs" / "no-cfg.dispatch.json").exists())
+
+        # 2. Missing config.json WITH registered -Model -> succeeds
+        crew = json.loads(crew_path.read_text(encoding="utf-8"))
+        crew["models"] = {"agy": ["gemini-4-neon-xhigh"]}
+        _write_lf(crew_path, json.dumps(crew, indent=2))
+        r_override = task("dispatch", "-Name", "override-ok", "-Model", "gemini-4-neon-xhigh", "-PromptFile", str(prompt))
+        self.assertEqual(r_override.returncode, 0, r_override.stdout + r_override.stderr)
+        self.assertIn("--model gemini-4-neon-xhigh", calls_path.read_text(encoding="utf-8").splitlines()[-1])
+
+        # 3. Corrupted config.json -> error names config.json path, Orca not called
+        _write_lf(cfg_path, "{not-valid-json")
+        calls_before = calls_bytes()
+        state_before = state_path.read_bytes()
+        r_corrupt = task("dispatch", "-Name", "corrupt-cfg", "-PromptFile", str(prompt))
+        self.assertEqual(r_corrupt.returncode, 2, r_corrupt.stdout + r_corrupt.stderr)
+        self.assertIn(str(cfg_path), r_corrupt.stdout)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(calls_bytes(), calls_before)
+        self.assertFalse((t1_dir / "logs" / "corrupt-cfg.dispatch.json").exists())
+
+        # 4. Empty pinned model in config.json without -Model -> refused, Orca not called
+        _write_lf(cfg_path, json.dumps({"runner_models": {"antigravity": "  ", "codex": "gpt-6.2-sol"}}))
+        calls_before = calls_bytes()
+        state_before = state_path.read_bytes()
+        r_empty_pin = task("dispatch", "-Name", "empty-pin", "-PromptFile", str(prompt))
+        self.assertEqual(r_empty_pin.returncode, 2, r_empty_pin.stdout + r_empty_pin.stderr)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(calls_bytes(), calls_before)
+        self.assertFalse((t1_dir / "logs" / "empty-pin.dispatch.json").exists())
+
+        # 5. Resume from source run with empty model -> refused, Orca not called
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["orca"]["last"]["agy"] = "ctx_empty"
+        state["orca"]["runs"]["legacy-empty"] = {"runner": "agy", "role": "dev", "dispatch": "ctx_empty", "model": "", "effort": ""}
+        _write_lf(state_path, json.dumps(state, indent=2))
+        state_before = state_path.read_bytes()
+        calls_before = calls_bytes()
+        r_resume_empty = task("dispatch", "-Name", "resume-empty", "-Resume", "-PromptFile", str(prompt))
+        self.assertEqual(r_resume_empty.returncode, 2, r_resume_empty.stdout + r_resume_empty.stderr)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(calls_bytes(), calls_before)
+        self.assertFalse((t1_dir / "logs" / "resume-empty.dispatch.json").exists())
+
+        # 6. Uppercase pinned runner_efforts -> lowercased in Orca call, state.json, and -Resume check
+        cfg = json.loads(cfg_bytes)
+        cfg["runner_efforts"]["codex"] = "XHIGH"
+        _write_lf(cfg_path, json.dumps(cfg, indent=2))
+        r_rev = task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(prompt))
+        self.assertEqual(r_rev.returncode, 0, r_rev.stdout + r_rev.stderr)
+        self.assertIn("--effort xhigh", calls_path.read_text(encoding="utf-8").splitlines()[-1])
+        run_rec = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+        self.assertEqual(run_rec["effort"], "xhigh")
+
+        r_rerev = task("dispatch", "-Runner", "codex", "-Name", "r2-rereview", "-Resume", "-PromptFile", str(prompt))
+        self.assertEqual(r_rerev.returncode, 0, r_rerev.stdout + r_rerev.stderr)
+        rerev_rec = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r2-rereview"]
+        self.assertEqual(rerev_rec["effort"], "xhigh")
+
+    def test_non_dispatch_rejects_resumefrom_and_build_removed(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        prompt = tool_dir / "prompt.md"
+        _write_lf(prompt, "测试参数拦截\n")
+        fake_delegate = tool_dir / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+        state_before = (t1_dir / "state.json").read_bytes()
+
+        r_run = task("run", "-Name", "r1", "-ResumeFrom", "T00", "-PromptFile", str(prompt), "-Delegate", str(fake_delegate))
+        self.assertEqual(r_run.returncode, 2, r_run.stdout + r_run.stderr)
+        self.assertIn("-ResumeFrom 只用于 dispatch", r_run.stdout)
+        self.assertFalse((t1_dir / "logs" / "r1.log").exists())
+
+        r_run_empty = task("run", "-Name", "r1-empty", "-ResumeFrom", "", "-PromptFile", str(prompt), "-Delegate", str(fake_delegate))
+        self.assertEqual(r_run_empty.returncode, 2, r_run_empty.stdout + r_run_empty.stderr)
+        self.assertIn("-ResumeFrom 只用于 dispatch", r_run_empty.stdout)
+        self.assertFalse((t1_dir / "logs" / "r1-empty.log").exists())
+
+        r_status = task("status", "-ResumeFrom", "T00")
+        self.assertEqual(r_status.returncode, 2, r_status.stdout + r_status.stderr)
+        self.assertIn("-ResumeFrom 只用于 dispatch", r_status.stdout)
+
+        r_build = task("test", "-Name", "t1", "-Build", str(fake_delegate))
+        self.assertNotEqual(r_build.returncode, 0)
+        self.assertFalse((t1_dir / "logs" / "t1.log").exists())
+        self.assertEqual((t1_dir / "state.json").read_bytes(), state_before)
+
+    def test_status_merged_outcome_and_extra_runs_no_duplicate(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 123\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        msg_file = t1_dir / "squash.txt"
+        _write_lf(msg_file, "T01: merged check\n")
+        self.assertEqual(task("squash", "-MessageFile", str(msg_file)).returncode, 0)
+        sq_sha = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))["squashed"]
+
+        # Merge squashed commit into master -> master=已合并(<master[:7]>)
+        _git(repo, ["merge", "--ff-only", sq_sha], env)
+        r_merged_exact = task("status")
+        self.assertEqual(r_merged_exact.returncode, 0, r_merged_exact.stdout + r_merged_exact.stderr)
+        self.assertIn(f"master=已合并({sq_sha[:7]})", r_merged_exact.stdout.splitlines()[0])
+
+        # Advance master further -> squashed is strict ancestor -> master=已合并(<new_master[:7]>)
+        _write_lf(repo / "README.md", "later commit\n")
+        _git(repo, ["add", "README.md"], env)
+        _git(repo, ["commit", "-m", "after merge"], env)
+        new_master = _git(repo, ["rev-parse", "refs/heads/master"], env)
+
+        # Populate outcome!=succeeded, outcome==succeeded, and non-r<N> extra runs in state.json
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        state["orca"] = {
+            "runs": {
+                "r1-dev": {
+                    "runner": "agy", "role": "dev", "dispatch": "d1",
+                    "ended": "2099-01-01T00:00:10Z", "seconds": 10, "outcome": "failed", "check": "CHECK_OK",
+                },
+                "r1-review": {
+                    "runner": "codex", "role": "review", "dispatch": "d2",
+                    "ended": "2099-01-01T00:00:20Z", "seconds": 20, "outcome": "cancelled", "verdict": "NEEDS_CHANGES", "check": "CHECK_OK",
+                },
+                "r2-fix": {
+                    "runner": "agy", "role": "dev", "dispatch": "d3",
+                    "ended": "2099-01-01T00:01:00Z", "seconds": 8, "outcome": "succeeded", "check": "CHECK_OK",
+                },
+                "r2-rereview": {
+                    "runner": "codex", "role": "review", "dispatch": "d4",
+                    "ended": "2099-01-01T00:01:15Z", "seconds": 9, "outcome": "succeeded", "verdict": "PASS", "check": "CHECK_OK",
+                },
+                "audit-pend": {"runner": "codex", "role": "review", "dispatch": "d_pend"},
+                "audit-chkfail": {
+                    "runner": "codex", "role": "review", "dispatch": "d_chkfail",
+                    "ended": "2099-01-01T00:02:00Z", "seconds": 12, "outcome": "failed", "verdict": "PASS", "check": "CHECK_FAILED 1",
+                },
+                "audit-chkok": {
+                    "runner": "codex", "role": "review", "dispatch": "d_chkok",
+                    "ended": "2099-01-01T00:02:20Z", "seconds": 6, "outcome": "succeeded", "verdict": "PASS", "check": "CHECK_OK",
+                },
+            }
+        }
+        _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
+
+        r_st = task("status")
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        lines = r_st.stdout.splitlines()
+        self.assertIn(f"master=已合并({new_master[:7]})", lines[0])
+
+        r1_row = next(ln for ln in lines if ln.startswith("| T01 | r1 |"))
+        cells_r1 = [c.strip() for c in r1_row.strip().strip("|").split("|")]
+        self.assertIn("outcome=failed", cells_r1[3])
+        self.assertIn("outcome=cancelled", cells_r1[5])
+        self.assertIn("NEEDS_CHANGES", cells_r1[5])
+
+        r2_row = next(ln for ln in lines if ln.startswith("| T01 | r2 |"))
+        cells_r2 = [c.strip() for c in r2_row.strip().strip("|").split("|")]
+        self.assertNotIn("outcome=", cells_r2[3])
+        self.assertNotIn("outcome=", cells_r2[5])
+
+        idx_non = lines.index("非 r<N> 派发：")
+        extra_lines = {ln.split("（", 1)[0][2:]: ln for ln in lines[idx_non + 1:] if ln.startswith("- ")}
+        self.assertEqual(extra_lines["audit-pend"].count("未 collect"), 1, extra_lines["audit-pend"])
+        self.assertEqual(extra_lines["audit-chkfail"].count("CHECK_FAILED 1"), 1, extra_lines["audit-chkfail"])
+        self.assertIn("只读检查 CHECK_FAILED 1", extra_lines["audit-chkfail"])
+        self.assertIn("outcome=failed", extra_lines["audit-chkfail"])
+        self.assertNotIn("check=CHECK_FAILED", extra_lines["audit-chkfail"])
+        self.assertEqual(extra_lines["audit-chkok"].count("CHECK_OK"), 1, extra_lines["audit-chkok"])
+        self.assertNotIn("outcome=", extra_lines["audit-chkok"])
+
+    def test_squash_rejects_multiline_message_without_blank_second_line(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 7\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
+        head_before = _git(wt, ["rev-parse", "HEAD"], env)
+        state_before = (t1_dir / "state.json").read_bytes()
+        bad_msg = t1_dir / "bad-msg.txt"
+        _write_lf(bad_msg, "T01: summary line\nsecond line without blank separator\n")
+
+        r_bad = task("squash", "-MessageFile", str(bad_msg))
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+        self.assertIn("第二行必须是空行", r_bad.stdout)
+        self.assertEqual(_git(wt, ["rev-parse", "HEAD"], env), head_before)
+        self.assertEqual((t1_dir / "state.json").read_bytes(), state_before)
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+
+        good_msg = t1_dir / "good-msg.txt"
+        _write_lf(good_msg, "T01: summary line\n\nDetailed body line.\n")
+        r_good = task("squash", "-MessageFile", str(good_msg))
+        self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
+        self.assertIn("SQUASHED", r_good.stdout)
+        self.assertEqual(_git(wt, ["log", "-1", "--format=%B"], env).strip(), "T01: summary line\n\nDetailed body line.")
+
 
 if __name__ == "__main__":
     unittest.main()

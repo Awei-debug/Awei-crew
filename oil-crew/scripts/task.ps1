@@ -8,8 +8,8 @@
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
 #   dispatch  -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-ResumeFrom <任务号>]
 #             [-Model <id>] [-Effort <low|medium|high|xhigh|max>] [-Orca <命令>]
-#             用 Orca 派发（代替 run）：首次 worker-start 用按次参数或配置固定值；续接核对角色、模型和强度后用 send。
-#             跨卡开发续接自动加工作树说明。派发记录写进 state.json，回执存 logs\<名>.dispatch.json
+#             用 Orca 派发（代替 run）：首次 worker-start 用按次参数或配置固定值（固定强度转小写），最终模型为空时拒绝；
+#             续接核对角色、模型和强度后用 send。跨卡开发续接自动加工作树说明。派发记录写进 state.json，回执存 logs\<名>.dispatch.json
 #   collect   -Name <名> [-Orca <命令>]
 #             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段和 worker_done 正文里较长的），
 #             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check；结果写回 state.json 的 orca.runs
@@ -20,8 +20,8 @@
 #   test      -Name <名>    在工作树里跑 crew.json 配置的 test_command，输出进 logs\<名>.log，按退出码或 SUITE 行汇总打印一行结论，结果写回 state.json 的 tests
 #   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 门禁只查主分支、HEAD 和分支（主控自己的改动），测试改名照常记下
 #   squash    -MessageFile <文件> [-Onto <提交>]
-#             留备份分支 agent/<任务号>-wip，把 -Onto（默认基线）之后的提交压成一个，并核对树不变
-#   status    只读打印卡的摘要（base/head/squashed、主分支、工作树、未提交改动）、派发与测试明细和各轮记录草稿
+#             校验提交说明格式（多行时第二行须为空行），留备份分支 agent/<任务号>-wip，把 -Onto（默认基线）之后的提交压成一个，并核对树不变
+#   status    只读打印卡的摘要（base/head/squashed、主分支含未动/已动/已合并、工作树、未提交改动）、派发与测试明细和各轮记录草稿（含非 succeeded 的 outcome）
 # 每个命令只打印结论（status 打印多行），细节在 tasks\<任务号>\logs\ 和 checks\。退出码：0 通过；1 检查、运行或测试没过；2 用法或环境错误。
 param(
     [Parameter(Mandatory, Position = 0)]
@@ -46,7 +46,6 @@ param(
     [string]$Repo = '',
     [string]$Root = (Get-Location).Path,
     [string]$Delegate = (Join-Path $PSScriptRoot 'run-delegate.ps1'),
-    [string]$Build = '',
     [string]$Orca = $(if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } else { 'orca' }),
     [ValidateNotNullOrEmpty()][string]$Model,
     [ValidateSet('low', 'medium', 'high', 'xhigh', 'max')][string]$Effort
@@ -205,12 +204,18 @@ function Format-DraftRunCell([object]$Run, [bool]$IsReview, [bool]$Collected) {
     $secRaw = Get-DictField $Run 'seconds' ''
     $secPart = if ($secRaw -ne '') { $secRaw } elseif (-not $Collected) { '未 collect' } else { '-' }
     $base = "$modelPart，$dispPart，$secPart"
+    $outcomeVal = Get-DictField $Run 'outcome' ''
+    $outcomeNote = if ($outcomeVal -and $outcomeVal -ne 'succeeded') { "outcome=$outcomeVal" } else { '' }
     if ($IsReview) {
         $verdict = Get-DictField $Run 'verdict' '-'
         $chk = Get-DictField $Run 'check' ''
-        if ($chk -and $chk -ne '-' -and $chk -ne 'CHECK_OK') { "$base：$verdict，只读检查 $chk" } else { "$base：$verdict" }
+        $revParts = [System.Collections.Generic.List[string]]::new()
+        $revParts.Add($verdict)
+        if ($chk -and $chk -ne '-' -and $chk -ne 'CHECK_OK') { $revParts.Add("只读检查 $chk") }
+        if ($outcomeNote) { $revParts.Add($outcomeNote) }
+        "$base：$($revParts -join '，')"
     } else {
-        $base
+        if ($outcomeNote) { "$base，$outcomeNote" } else { $base }
     }
 }
 
@@ -441,6 +446,7 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
 
 try {
     if ($Command -ne 'dispatch' -and ($Model -or $Effort)) { throw '-Model 和 -Effort 只用于 dispatch' }
+    if ($Command -ne 'dispatch' -and $PSBoundParameters.ContainsKey('ResumeFrom')) { throw '-ResumeFrom 只用于 dispatch' }
     if (-not (Test-Path -LiteralPath $crewFile)) {
         throw "缺少项目配置文件 $crewFile：请先在工具目录创建 crew.json（可用 init.ps1 生成），或用 -Root 指定工具目录"
     }
@@ -541,10 +547,10 @@ try {
             ''
         }
         $values = [ordered]@{
-            RULES = $rules
+            RULES = $rules.Replace('{{WT}}', $wt)
             TASK = $Task; WT = $wt; BRANCH = $branch; BASE = $s.base; HEAD = $s.head
             PREV = $(if ($snaps.Count -ge 2) { $snaps[-2].sha } else { $s.base })
-            N = $Round; IDS = $Ids; EXTRA = $Extra
+            N = $Round; IDS = $Ids; EXTRA = $Extra; RENAMED_TESTS = $renamedSection
         }
         if ($text.Contains('{{CARD}}')) {
             if (-not (Test-Path -LiteralPath $card)) { throw "模板要用任务卡，但没有 $card" }
@@ -555,20 +561,19 @@ try {
             $itemsPath = Resolve-Abs $Items $origCwd
             $values.ITEMS = (Get-Content -LiteralPath $itemsPath -Raw -Encoding utf8).Trim()
         }
-        $segments = $text.Split([string[]]@('{{RENAMED_TESTS}}'), [StringSplitOptions]::None)
-        $rendered = [System.Collections.Generic.List[string]]::new()
-        foreach ($rawSeg in $segments) {
-            $seg = $rawSeg
-            foreach ($k in @($values.Keys)) {
-                $v = [string]$values[$k]
-                if ($seg.Contains("{{$k}}") -and -not $v -and $k -ne 'EXTRA') { throw "模板里的 {{$k}} 没有给值" }
-                $seg = $seg.Replace("{{$k}}", $v)
+        $unknown = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $text = [regex]::Replace($text, '\{\{([A-Z_]+)\}\}', [System.Text.RegularExpressions.MatchEvaluator]{
+            param($m)
+            $k = $m.Groups[1].Value
+            if (-not $values.Contains($k)) {
+                $null = $unknown.Add($m.Value)
+                return $m.Value
             }
-            $left = @([regex]::Matches($seg, '\{\{[A-Z_]+\}\}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
-            if ($left.Count) { throw "模板里还有不认识的占位符：$($left -join ' ')" }
-            $rendered.Add($seg)
-        }
-        $text = @($rendered) -join $renamedSection
+            $v = [string]$values[$k]
+            if (-not $v -and $k -notin @('EXTRA', 'RENAMED_TESTS')) { throw "模板里的 {{$k}} 没有给值" }
+            $v
+        })
+        if ($unknown.Count) { throw "模板里还有不认识的占位符：$((@($unknown) | Sort-Object) -join ' ')" }
         if ($text.Length -ge 30000) { throw "提示词有 $($text.Length) 个字符，超过 30000（命令行长度的上限）" }
         $out = Join-Path $dir "prompts\$Name.md"
         Set-Content -LiteralPath $out -Value $text -Encoding utf8NoBOM -NoNewline
@@ -636,11 +641,23 @@ try {
         $role = (Get-Role $Runner $Role).ToLowerInvariant()
         $agent = if ($Runner -eq 'codex') { 'codex' } else { 'antigravity' }
         $pinFile = Join-Path $Root 'oil-delegate\config.json'
-        $pin = if (Test-Path -LiteralPath $pinFile) { Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
-        $pinModel = if ($pin.runner_models -is [hashtable]) { [string]$pin.runner_models[$agent] } else { '' }
-        $pinEffort = if ($pin.runner_efforts -is [hashtable]) { [string]$pin.runner_efforts[$agent] } else { '' }
-        $modelId = if ($Model) { $Model } else { $pinModel }
-        $effortLevel = if ($Effort) { $Effort.ToLowerInvariant() } else { $pinEffort }
+        $pin = $null
+        if (Test-Path -LiteralPath $pinFile) {
+            try {
+                $pin = Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+            } catch {
+                throw "无法解析 ${pinFile}：$($_.Exception.Message)"
+            }
+            if ($pin -isnot [hashtable]) { throw "$pinFile 必须是 JSON 对象" }
+        }
+        $pinModel = if ($pin -is [hashtable] -and $pin.runner_models -is [hashtable] -and $null -ne $pin.runner_models[$agent]) {
+            ([string]$pin.runner_models[$agent]).Trim()
+        } else { '' }
+        $pinEffort = if ($pin -is [hashtable] -and $pin.runner_efforts -is [hashtable] -and $null -ne $pin.runner_efforts[$agent]) {
+            ([string]$pin.runner_efforts[$agent]).Trim().ToLowerInvariant()
+        } else { '' }
+        $modelId = if ($Model) { $Model.Trim() } else { $pinModel }
+        $effortLevel = if ($Effort) { $Effort.Trim().ToLowerInvariant() } else { $pinEffort }
         $title = "$Task-$Name"
         $prev = ''
         $oldWt = ''
@@ -680,12 +697,13 @@ try {
             $modelId = $previousRun.model
             $effortLevel = $previousRun.effort
             $oldWt = if ($crossTask) { Join-Path $Root "wt\$sourceTask" } else { [string]$previousRun.old_worktree }
-        } elseif ($Model -and $Model -cne $pinModel) {
+        } elseif ($modelId -and $modelId -cne $pinModel) {
             $registered = if ($crew.models -is [hashtable]) { ,$crew.models[$Runner] }
-            if ($registered -isnot [array] -or $Model -cnotin $registered) {
-                throw "-Model '$Model' 未在 $crewFile 的 models.$Runner 中登记"
+            if ($registered -isnot [array] -or $modelId -cnotin $registered) {
+                throw "-Model '$modelId' 未在 $crewFile 的 models.$Runner 中登记"
             }
         }
+        if (-not $modelId) { throw "未配置 $agent 模型：请在 $pinFile 设置 runner_models.$agent 或传 -Model" }
 
         $s = if ($prev -and -not $crossTask) { $src } else { Read-State }
         $prompt = Get-PromptPath
@@ -855,24 +873,18 @@ try {
         $log = Join-Path $dir "logs\$Name.log"
         if (Test-Path -LiteralPath $log) { throw "$log 已经存在：换一个 -Name" }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        if ($Build) {
-            $buildPath = Resolve-Abs $Build $origCwd
-            & pwsh -NoProfile -File $buildPath -Source $wt *> $log
+        if ($testCommand -isnot [string] -or -not $testCommand.Trim()) {
+            throw "$crewFile 的 test_command 必须是非空字符串"
+        }
+        Push-Location -LiteralPath $wt
+        try {
+            $expanded = Expand-TestTokens $testCommand $py
+            $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+            & pwsh -NoProfile -EncodedCommand $enc *> $log
             $code = $LASTEXITCODE
-        } else {
-            if ($testCommand -isnot [string] -or -not $testCommand.Trim()) {
-                throw "$crewFile 的 test_command 必须是非空字符串"
-            }
-            Push-Location -LiteralPath $wt
-            try {
-                $expanded = Expand-TestTokens $testCommand $py
-                $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
-                $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
-                & pwsh -NoProfile -EncodedCommand $enc *> $log
-                $code = $LASTEXITCODE
-            } finally {
-                Pop-Location
-            }
+        } finally {
+            Pop-Location
         }
         $secs = [int]$sw.Elapsed.TotalSeconds
         $text = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log -Encoding utf8) } else { @() }
@@ -924,6 +936,12 @@ try {
         Need $MessageFile '-MessageFile'
         $msgPath = Resolve-Abs $MessageFile $origCwd
         if (-not (Test-Path -LiteralPath $msgPath)) { throw "没有提交信息文件 $msgPath" }
+        $msgRaw = [string](Get-Content -LiteralPath $msgPath -Raw -Encoding utf8)
+        if ([string]::IsNullOrWhiteSpace($msgRaw)) { throw "提交说明 $msgPath 不能为空" }
+        $msgLines = @($msgRaw.Trim("`r", "`n") -split '\r?\n')
+        if ($msgLines.Count -ge 2 -and $msgLines[1].Trim() -ne '') {
+            throw "提交说明 $msgPath 有多行时第二行必须是空行（避免标题和正文连在一起）"
+        }
         $s = Read-State
         $r = Invoke-Check -Label 'squash' -Mode 'readonly'
         $r.Lines
@@ -960,12 +978,22 @@ try {
         $baseFull = Get-DictField $s 'base' ''
         $baseShort = Format-ShortSha $baseFull
         $headShort = Format-ShortSha $(Get-DictField $s 'head' '')
-        $squashedShort = Format-ShortSha $(Get-DictField $s 'squashed' '')
+        $squashedFull = Get-DictField $s 'squashed' ''
+        $squashedShort = Format-ShortSha $squashedFull
         $masterState = '-'
         try {
             $masterSha = @(Invoke-Git @('-C', $Repo, 'rev-parse', "refs/heads/$mainBranch"))[0]
-            if ($masterSha -and $baseFull) {
-                $masterState = if ($masterSha -eq $baseFull) { '未动' } else { "已动($(Format-ShortSha $masterSha))" }
+            if ($masterSha) {
+                $isMerged = $false
+                if ($squashedFull) {
+                    try { Invoke-Git @('-C', $Repo, 'merge-base', '--is-ancestor', $squashedFull, $masterSha) | Out-Null; $isMerged = $true }
+                    catch { }
+                }
+                if ($isMerged) {
+                    $masterState = "已合并($(Format-ShortSha $masterSha))"
+                } elseif ($baseFull) {
+                    $masterState = if ($masterSha -eq $baseFull) { '未动' } else { "已动($(Format-ShortSha $masterSha))" }
+                }
             }
         } catch { }
         $wtExists = Test-Path -LiteralPath $wt -PathType Container
@@ -1113,10 +1141,12 @@ try {
                 foreach ($er in $extraRuns) {
                     $rObj = $er.Run
                     $rRole = Get-DictField $rObj 'role'
-                    $pendingTag = if (-not $er.Collected) { '；未 collect' } else { '' }
-                    $cellText = Format-DraftRunCell $rObj ($rRole -eq 'review') $er.Collected
+                    $isRev = ($rRole -eq 'review')
+                    $cellText = Format-DraftRunCell $rObj $isRev $er.Collected
                     $chkText = Get-DictField $rObj 'check'
-                    "- $($er.Name)（$rRole）：$cellText；check=$chkText$pendingTag"
+                    $hasRevCheckFail = $isRev -and $chkText -and $chkText -ne '-' -and $chkText -ne 'CHECK_OK'
+                    $chkSuffix = if ($hasRevCheckFail) { '' } else { "；check=$chkText" }
+                    "- $($er.Name)（$rRole）：$cellText$chkSuffix"
                 }
             }
         }
