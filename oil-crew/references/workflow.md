@@ -68,7 +68,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 | 门禁 | 项目配置了合并前门禁才跑 | |
 | 同步 | 有新模块或新约定时改 `AGENTS.md`，再 `snapshot -Name agents-md -Force` | 保持原来的换行。Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换。测试数、进度文档等到批末一次改 |
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | 有批次授权就直接合并，没有就先问用户 |
-| 记录 | `status.md` 每轮加一行，改「当前」 | |
+| 记录 | 从 `status` 的草稿抄一行进 `status.md`、补上「分诊」，再改「当前」 | |
 
 没有 Orca 时，表里的 `dispatch` 加 `collect` 换成一条 `run`，按 `tools.md` 的「回退」传参。
 
@@ -92,7 +92,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 上下文被压缩、换了主控会话、额度用完后恢复，都按这四步接上：
 
 1. 读批次 `status.md` 的「当前」。
-2. 对还没合并的卡，看 `state.json` 的 `orca.runs` 最后一轮，再看 `logs\<名>.md` 在不在：派了却没有报告的，就是还没 `collect`。
+2. 对还没合并的卡，先跑 `task.ps1 status` 看工作树、各次派发与测试明细；标了「未 collect」的就是还没 `collect`。
 3. `ORCA orchestration run-current` 看当前会话有没有绑定 Orca run；为空就 `run-use --id <run>`（run 号在 `orca.runs` 或派发回执里），见 `orca.md` 的「续接」。
 4. 对没 `collect` 的派发跑 `collect`；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。
 

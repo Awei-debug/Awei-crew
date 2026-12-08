@@ -21,10 +21,11 @@
 #   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 只查主分支、HEAD 和分支（主控自己的改动）
 #   squash    -MessageFile <文件> [-Onto <提交>]
 #             留备份分支 agent/<任务号>-wip，把 -Onto（默认基线）之后的提交压成一个，并核对树不变
-# 每个命令只打印结论，细节在 tasks\<任务号>\logs\ 和 checks\。退出码：0 通过；1 检查、运行或测试没过；2 用法或环境错误。
+#   status    只读打印卡的摘要（base/head/squashed、主分支、工作树、未提交改动）、派发与测试明细和各轮记录草稿
+# 每个命令只打印结论（status 打印多行），细节在 tasks\<任务号>\logs\ 和 checks\。退出码：0 通过；1 检查、运行或测试没过；2 用法或环境错误。
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('start', 'prompt', 'run', 'dispatch', 'collect', 'check', 'test', 'snapshot', 'squash')][string]$Command,
+    [ValidateSet('start', 'prompt', 'run', 'dispatch', 'collect', 'check', 'test', 'snapshot', 'squash', 'status')][string]$Command,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Task,
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Name = '',
     [ValidateSet('agy', 'codex')][string]$Runner = 'agy',
@@ -157,6 +158,81 @@ function Read-State {
 
 function Save-State($State) {
     $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $stateFile -Encoding utf8NoBOM
+}
+
+function Format-ShortSha([object]$Sha) {
+    if ($null -eq $Sha) { return '-' }
+    $text = ([string]$Sha).Trim()
+    if (-not $text) { return '-' }
+    if ($text.Length -gt 7) { return $text.Substring(0, 7) }
+    $text
+}
+
+function Format-Timestamp([object]$Value) {
+    if ($null -eq $Value) { return '-' }
+    if ($Value -is [datetime]) {
+        $u = $Value.ToUniversalTime()
+        if ($u.Ticks % 10000000 -eq 0) { return $u.ToString('yyyy-MM-ddTHH:mm:ssZ') }
+        return $u.ToString('o')
+    }
+    $text = ([string]$Value).Trim()
+    if ($text) { $text } else { '-' }
+}
+
+function Get-RoundPrefix([string]$EntryName) {
+    if ($EntryName -cmatch '^(r([0-9]+))(?:$|[^0-9])') {
+        return [pscustomobject]@{ Key = $Matches[1]; Num = [int]$Matches[2] }
+    }
+}
+
+function Get-DictField([object]$Dict, [string]$Key, [string]$Default = '-') {
+    if ($Dict -isnot [System.Collections.IDictionary] -or -not $Dict.Contains($Key)) { return $Default }
+    $val = $Dict[$Key]
+    if ($null -eq $val) { return $Default }
+    $text = ([string]$val).Trim()
+    if ($text -eq '') { $Default } else { $text }
+}
+
+function Format-DraftRunCell([object]$Run, [bool]$IsReview, [bool]$Collected) {
+    $modelVal = Get-DictField $Run 'model' ''
+    $effortVal = Get-DictField $Run 'effort' ''
+    $modelPart = if ($modelVal -and $effortVal) { "$modelVal $effortVal" }
+                 elseif ($modelVal) { $modelVal }
+                 elseif ($effortVal) { "- $effortVal" }
+                 else { '-' }
+    $dispRaw = Get-DictField $Run 'dispatch' ''
+    $dispPart = if ($dispRaw) { "``$dispRaw``" } else { '-' }
+    $secRaw = Get-DictField $Run 'seconds' ''
+    $secPart = if ($secRaw -ne '') { $secRaw } elseif (-not $Collected) { '未 collect' } else { '-' }
+    $base = "$modelPart，$dispPart，$secPart"
+    if ($IsReview) {
+        $verdict = Get-DictField $Run 'verdict' '-'
+        $chk = Get-DictField $Run 'check' ''
+        if ($chk -and $chk -ne '-' -and $chk -ne 'CHECK_OK') { "$base：$verdict，只读检查 $chk" } else { "$base：$verdict" }
+    } else {
+        $base
+    }
+}
+
+function Format-DraftTestCell([object]$TestEntry) {
+    $raw = Get-DictField $TestEntry 'summary' '-'
+    if ($raw -eq '-') {
+        $secRaw = Get-DictField $TestEntry 'seconds' ''
+        $secPart = if ($secRaw -ne '') { "${secRaw}s" } else { '-' }
+        if ($TestEntry -is [System.Collections.IDictionary] -and $TestEntry.Contains('passed') -and $null -ne $TestEntry['passed']) {
+            $tag = if ([bool]$TestEntry['passed']) { 'TEST_OK' } else { 'TEST_FAILED' }
+            return "$tag，$secPart"
+        }
+        return $(if ($secPart -ne '-') { $secPart } else { '-' })
+    }
+    if ($raw -match '^(TEST_OK|TEST_FAILED)\s+(\d+/\d+)\s+skipped=(\d+)\s+wall=(\d+s)') {
+        $prefix = if ($Matches[1] -eq 'TEST_FAILED') { 'TEST_FAILED ' } else { '' }
+        return "$prefix$($Matches[2])，$($Matches[4])"
+    }
+    if ($raw -match '^(TEST_OK|TEST_FAILED)\s+exit=(\d+)\s+wall=(\d+s)') {
+        return "$($Matches[1]) exit=$($Matches[2])，$($Matches[3])"
+    }
+    ($raw.Replace('|', '；') -replace '\r?\n', ' ')
 }
 
 function Get-Allow {
@@ -354,12 +430,13 @@ function Invoke-Check([string]$Label, [ValidateSet('scope', 'readonly', 'refs')]
     }
     $stat = (@(Invoke-Git @('-C', $wt, 'diff', '--shortstat', 'HEAD')) -join ' ').Trim()
     $summary = "$Label changed=$($changed.Count) untracked=$($untracked.Count)" + $(if ($stat) { " ($stat)" } else { '' }) + $skipTestTag
-    $verdict = if ($problems.Count) { "CHECK_FAILED $($problems.Count) $summary" } else { "CHECK_OK $summary" }
+    $checkSummary = if ($problems.Count) { "CHECK_FAILED $($problems.Count)" } else { 'CHECK_OK' }
+    $verdict = "$checkSummary $summary"
     $display = @($problems) + @($notes) + @($verdict)
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'checks') | Out-Null
     (@($display) + "changed: $($changed -join ', ')" + "untracked: $($untracked -join ', ')") |
         Set-Content -LiteralPath (Join-Path $dir "checks\$Label.txt") -Encoding utf8NoBOM
-    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Lines = $display; Renamed = @($renamed) }
+    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Lines = $display; Renamed = @($renamed); Summary = $checkSummary }
 }
 
 try {
@@ -735,12 +812,34 @@ try {
                 }
             }
         }
+        $endedAt = $null
+        if ($done -is [System.Collections.IDictionary] -and $done.Contains('created_at') -and $null -ne $done.created_at) {
+            if ($done.created_at -is [datetime]) {
+                $endedAt = $done.created_at.ToUniversalTime()
+            } else {
+                try { $endedAt = ([datetime]$done.created_at).ToUniversalTime() }
+                catch {
+                    $rawEnd = ([string]$done.created_at).Trim()
+                    if ($rawEnd) { $endedAt = $rawEnd }
+                }
+            }
+        }
+        $secondsVal = $null
         $secs = ''
-        try { $secs = ' ' + [int](([datetime]$done.created_at).ToUniversalTime() - ([datetime]$info.started).ToUniversalTime()).TotalSeconds + 's' } catch { }
+        try {
+            $secondsVal = [long](([datetime]$done.created_at).ToUniversalTime() - ([datetime]$info.started).ToUniversalTime()).TotalSeconds
+            $secs = " ${secondsVal}s"
+        } catch { }
         "$(if ($ok) { 'COLLECT_OK' } else { 'COLLECT_FAILED' }) $Name $rnr dispatch=$id outcome=$outcome$secs" + $(if ($verdict) { " review=$verdict" } else { '' })
         "  output: $reportPath"
         $notes
         $r = Invoke-Check -Label $Name -Mode $(if ($role -eq 'review') { 'readonly' } else { 'scope' })
+        if ($null -ne $endedAt) { $info.ended = $endedAt } elseif ($info.Contains('ended')) { $info.Remove('ended') }
+        if ($null -ne $secondsVal) { $info.seconds = $secondsVal } elseif ($info.Contains('seconds')) { $info.Remove('seconds') }
+        $info.outcome = $outcome
+        if ($role -eq 'review' -and $verdict) { $info.verdict = $verdict } elseif ($info.Contains('verdict')) { $info.Remove('verdict') }
+        $info.check = $r.Summary
+        Save-State $s
         $r.Lines
         if (-not ($ok -and $r.Ok)) { exit 1 }
     }
@@ -787,10 +886,21 @@ try {
                 "$($g[1].Value) $($g[2].Value) $($g[5].Value)s" + $(if ($g[6].Value -ne 'OK') { ' FAILED' } else { '' })
             }
             $summary = "$($total - $failed)/$total skipped=$skipped wall=${secs}s | $($per -join ' | ')"
-            if ($code -eq 0) { "TEST_OK $summary" } else { "TEST_FAILED $summary（日志 $log）"; exit 1 }
+            $line = if ($code -eq 0) { "TEST_OK $summary" } else { "TEST_FAILED $summary（日志 $log）" }
         } else {
-            if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）"; exit 1 }
+            $line = if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）" }
         }
+        $s = Read-State
+        if (-not $s.Contains('tests') -or $s.tests -isnot [System.Collections.IDictionary]) { $s.tests = [ordered]@{} }
+        $s.tests[$Name] = [ordered]@{
+            passed  = ($code -eq 0)
+            summary = $line
+            seconds = $secs
+            ended   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }
+        Save-State $s
+        $line
+        if ($code -ne 0) { exit 1 }
     }
     'snapshot' {
         Need $Name '-Name'
@@ -843,6 +953,173 @@ try {
         }
         "合并到主分支 $mainBranch（用户批准后）：git -C $qRepo merge --ff-only $sha"
         "清理：git -C $qRepo worktree remove $qWt; git -C $qRepo branch -d $qBranch"
+    }
+    'status' {
+        $s = Read-State
+        $taskId = Get-DictField $s 'task' $Task
+        $baseFull = Get-DictField $s 'base' ''
+        $baseShort = Format-ShortSha $baseFull
+        $headShort = Format-ShortSha $(Get-DictField $s 'head' '')
+        $squashedShort = Format-ShortSha $(Get-DictField $s 'squashed' '')
+        $masterState = '-'
+        try {
+            $masterSha = @(Invoke-Git @('-C', $Repo, 'rev-parse', "refs/heads/$mainBranch"))[0]
+            if ($masterSha -and $baseFull) {
+                $masterState = if ($masterSha -eq $baseFull) { '未动' } else { "已动($(Format-ShortSha $masterSha))" }
+            }
+        } catch { }
+        $wtExists = Test-Path -LiteralPath $wt -PathType Container
+        $wtState = if ($wtExists) { '在' } else { '不在' }
+        $dirtyState = '-'
+        if ($wtExists) {
+            try { $dirtyState = [string]@(Invoke-Git @('-C', $wt, 'status', '--porcelain', '--untracked-files=all')).Count } catch { }
+        }
+        "STATUS $taskId base=$baseShort head=$headShort squashed=$squashedShort ${mainBranch}=$masterState 工作树=$wtState 未提交=$dirtyState"
+
+        $runsDict = if ($s.Contains('orca') -and $s.orca -is [System.Collections.IDictionary] -and $s.orca.Contains('runs') -and $s.orca.runs -is [System.Collections.IDictionary]) {
+            $s.orca.runs
+        } else {
+            $null
+        }
+        $testsDict = if ($s.Contains('tests') -and $s.tests -is [System.Collections.IDictionary]) { $s.tests } else { $null }
+
+        $roundMap = @{}
+        $ensureRound = {
+            param([int]$Num, [string]$Key)
+            if (-not $roundMap.ContainsKey($Num)) {
+                $roundMap[$Num] = [pscustomobject]@{
+                    Key   = $Key
+                    Devs  = [System.Collections.Generic.List[object]]::new()
+                    Revs  = [System.Collections.Generic.List[object]]::new()
+                    Tests = [System.Collections.Generic.List[object]]::new()
+                }
+            }
+            $roundMap[$Num]
+        }
+        $extraRuns = [System.Collections.Generic.List[object]]::new()
+
+        if ($null -ne $runsDict -and $runsDict.Count -gt 0) {
+            foreach ($runName in $runsDict.Keys) {
+                $run = $runsDict[$runName]
+                $rnrVal = Get-DictField $run 'runner'
+                $roleVal = Get-DictField $run 'role'
+                $modelVal = Get-DictField $run 'model'
+                $effortVal = Get-DictField $run 'effort'
+                $dispVal = Get-DictField $run 'dispatch'
+                $secRaw = Get-DictField $run 'seconds' ''
+                $secVal = if ($secRaw -ne '') { "${secRaw}s" } else { '-' }
+                $outVal = Get-DictField $run 'outcome'
+                $verdVal = Get-DictField $run 'verdict'
+                $chkVal = Get-DictField $run 'check'
+                $logExists = Test-Path -LiteralPath (Join-Path $dir "logs\$runName.md") -PathType Leaf
+                $logVal = if ($logExists) { '在' } else { '不在' }
+                $collected = $logExists -or ((Get-DictField $run 'ended' '') -ne '') -or ($outVal -ne '-') -or ($chkVal -ne '-')
+                $pendingTag = if (-not $collected) { ' 未 collect' } else { '' }
+                "RUN $runName runner=$rnrVal role=$roleVal model=$modelVal effort=$effortVal dispatch=$dispVal seconds=$secVal outcome=$outVal verdict=$verdVal check=$chkVal logs\$runName.md=$logVal$pendingTag"
+
+                $entry = [pscustomobject]@{ Name = $runName; Run = $run; Collected = $collected }
+                $rp = Get-RoundPrefix $runName
+                if ($null -ne $rp) {
+                    $rb = & $ensureRound $rp.Num $rp.Key
+                    $draftRole = if ($roleVal -eq 'dev' -or $roleVal -eq 'review') {
+                        $roleVal
+                    } elseif ($runName -match '(?:^|[-_.])(?:rereview|review)(?:$|[-_.\d])') {
+                        'review'
+                    } elseif ($runName -match '(?:^|[-_.])(?:dev|fix)(?:$|[-_.\d])') {
+                        'dev'
+                    } elseif ($rnrVal -eq 'codex') {
+                        'review'
+                    } else {
+                        'dev'
+                    }
+                    if ($draftRole -eq 'review') { $rb.Revs.Add($entry) } else { $rb.Devs.Add($entry) }
+                } else {
+                    $extraRuns.Add($entry)
+                }
+            }
+        } elseif ($s.Contains('sessions') -and $s.sessions -is [System.Collections.IDictionary]) {
+            if ($s.sessions.Count -gt 0) {
+                $pairs = @(foreach ($k in $s.sessions.Keys) { "$k=$(Get-DictField $s.sessions $k)" })
+                "SESSIONS $($pairs -join ' ')"
+            } else {
+                'SESSIONS -'
+            }
+        }
+
+        if ($null -ne $testsDict -and $testsDict.Count -gt 0) {
+            foreach ($tName in $testsDict.Keys) {
+                $t = $testsDict[$tName]
+                $passedVal = if ($t -is [System.Collections.IDictionary] -and $t.Contains('passed') -and $null -ne $t['passed']) {
+                    if ([bool]$t['passed']) { 'true' } else { 'false' }
+                } else {
+                    '-'
+                }
+                $secRaw = Get-DictField $t 'seconds' ''
+                $secVal = if ($secRaw -ne '') { "${secRaw}s" } else { '-' }
+                $endedVal = Format-Timestamp $(if ($t -is [System.Collections.IDictionary] -and $t.Contains('ended')) { $t['ended'] } else { $null })
+                $sumVal = Get-DictField $t 'summary'
+                "TEST $tName passed=$passedVal seconds=$secVal ended=$endedVal | $sumVal"
+                $rp = Get-RoundPrefix $tName
+                if ($null -ne $rp) {
+                    $rb = & $ensureRound $rp.Num $rp.Key
+                    $rb.Tests.Add([pscustomobject]@{ Name = $tName; Test = $t })
+                }
+            }
+        }
+
+        $snaps = if ($s.Contains('snapshots') -and $null -ne $s.snapshots) { @($s.snapshots) } else { @() }
+        foreach ($snap in $snaps) {
+            $snapName = Get-DictField $snap 'name' ''
+            if ($snapName -cmatch '^r([0-9]+)$') {
+                $null = & $ensureRound ([int]$Matches[1]) $snapName
+            }
+        }
+
+        $roundNums = @($roundMap.Keys | Sort-Object)
+        if ($roundNums.Count -gt 0 -or $extraRuns.Count -gt 0) {
+            '各轮记录草稿：'
+            if ($roundNums.Count -gt 0) {
+                '| 卡 | 轮次 | 快照 | 开发（模型，运行号，秒） | 检查和测试 | 审查（模型，运行号，秒）和结论 | 分诊 |'
+                '|---|---|---|---|---|---|---|'
+                foreach ($num in $roundNums) {
+                    $rb = $roundMap[$num]
+                    $rk = $rb.Key
+                    $matchSnap = @($snaps | Where-Object { (Get-DictField $_ 'name' '') -eq $rk }) | Select-Object -Last 1
+                    $snapShort = Format-ShortSha $(Get-DictField $matchSnap 'sha' '')
+                    $snapCell = if ($snapShort -ne '-') { "``$snapShort``" } else { '-' }
+                    $devCell = if ($rb.Devs.Count -gt 0) {
+                        (@($rb.Devs | ForEach-Object { Format-DraftRunCell $_.Run $false $_.Collected })) -join '；'
+                    } else { '-' }
+                    $chkParts = @($rb.Devs | ForEach-Object { Get-DictField $_.Run 'check' '' } | Where-Object { $_ -ne '' })
+                    $chkPart = if ($chkParts.Count -gt 0) { $chkParts -join '；' } else { '' }
+                    $testPart = if ($rb.Tests.Count -gt 0) {
+                        (@($rb.Tests | ForEach-Object {
+                            $txt = Format-DraftTestCell $_.Test
+                            if ($rb.Tests.Count -gt 1 -and $_.Name -ne $rk) { "$($_.Name) $txt" } else { $txt }
+                        })) -join '；'
+                    } else { '' }
+                    $checkTestCell = if ($chkPart -and $testPart) { "$chkPart；$testPart" }
+                                     elseif ($chkPart) { "$chkPart；-" }
+                                     elseif ($testPart) { "-；$testPart" }
+                                     else { '-' }
+                    $revCell = if ($rb.Revs.Count -gt 0) {
+                        (@($rb.Revs | ForEach-Object { Format-DraftRunCell $_.Run $true $_.Collected })) -join '；'
+                    } else { '-' }
+                    "| $taskId | $rk | $snapCell | $devCell | $checkTestCell | $revCell |  |"
+                }
+            }
+            if ($extraRuns.Count -gt 0) {
+                '非 r<N> 派发：'
+                foreach ($er in $extraRuns) {
+                    $rObj = $er.Run
+                    $rRole = Get-DictField $rObj 'role'
+                    $pendingTag = if (-not $er.Collected) { '；未 collect' } else { '' }
+                    $cellText = Format-DraftRunCell $rObj ($rRole -eq 'review') $er.Collected
+                    $chkText = Get-DictField $rObj 'check'
+                    "- $($er.Name)（$rRole）：$cellText；check=$chkText$pendingTag"
+                }
+            }
+        }
     }
     }
 } catch {

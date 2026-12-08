@@ -1,6 +1,6 @@
 # 工具
 
-## `task.ps1` 的九个命令
+## `task.ps1` 的十个命令
 
 在工具目录里运行：`pwsh -NoProfile -File <oil-crew>\scripts\task.ps1 <命令> -Task <任务号> [-Root <工具目录>] [参数]`。
 
@@ -17,6 +17,7 @@
 | `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，只查主分支、HEAD 和分支 |
 | `squash` | 留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
+| `status` | 只读打印卡摘要（base/head/squashed、主分支、工作树、未提交改动）、派发与测试明细（兼容老文件）及 `status.md`「各轮记录」草稿；不调 Orca、不写文件 |
 
 - `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
 - `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值，仅当次生效。`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时两个参数只参与来源比对。`run` 传这两个参数会报错。
