@@ -6,7 +6,7 @@
 
 | 工具目录里 | 内容 |
 |---|---|
-| `crew.json` | 仓库路径、主分支、Python 路径、测试命令、规则说明、测试识别规则 |
+| `crew.json` | 仓库路径、主分支、Python 路径、测试命令、规则说明、测试识别规则；可选的 `models`（`dispatch -Model` 能用的模型登记） |
 | `tasks\<任务号>\` | 一个任务的全部过程文件，见下 |
 | `wt\<任务号>\` | 这个任务的 git 工作树 |
 | `oil-delegate\` | oil-delegate 的 `config.json`（固定执行器、角色、模型和推理强度）和运行记录 `runs\` |
@@ -16,7 +16,7 @@
 | 一个任务的目录 | 内容 |
 |---|---|
 | `card.md` | 任务卡 |
-| `state.json` | 基线、当前 HEAD、每轮的快照、每次派发的记录（执行器、角色、dispatch id、run、开始时间）、压缩后的提交 |
+| `state.json` | 基线、当前 HEAD、每轮的快照、每次派发的记录（执行器、角色、模型、强度、dispatch id、run、开始时间，`collect` 后的结果）、每次测试的结果、压缩后的提交 |
 | `prompts\` | 每次运行的提示词，如 `r1-dev.md`、`r1-review.md`、`r2-fix.md`、`r2-rereview.md` |
 | `logs\`、`checks\` | 运行输出、Agent 报告原文、派发回执和检查明细 |
 | `fix-r<N>-items.md` | 分诊后交给开发返修的问题清单 |

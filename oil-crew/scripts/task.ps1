@@ -11,14 +11,14 @@
 #             用 Orca 派发（代替 run）：首次 worker-start 用按次参数或配置固定值；续接核对角色、模型和强度后用 send。
 #             跨卡开发续接自动加工作树说明。派发记录写进 state.json，回执存 logs\<名>.dispatch.json
 #   collect   -Name <名> [-Orca <命令>]
-#             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段），
-#             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check
+#             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段和 worker_done 正文里较长的），
+#             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check；结果写回 state.json 的 orca.runs
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
 #             按 crew.json 的 test_rules 查删测试（旧断言多重集全在时只提示 TEST_RENAMED，少断言或未配 assert_pattern 判 TEST_REMOVED；
 #             测试名都在但少旧断言只提示；新增跳过行判 TEST_SKIPPED；未配置 test_rules 时跳过并在结论注明）；改过的文本文件无 BOM（CRLF 只提示）。-ReadOnly：什么都不许改
-#   test      -Name <名>    在工作树里跑 crew.json 配置的 test_command，输出进 logs\<名>.log，按退出码或 SUITE 行汇总打印一行结论
-#   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 只查主分支、HEAD 和分支（主控自己的改动）
+#   test      -Name <名>    在工作树里跑 crew.json 配置的 test_command，输出进 logs\<名>.log，按退出码或 SUITE 行汇总打印一行结论，结果写回 state.json 的 tests
+#   snapshot  -Name <名> [-Force]    check 通过后提交 wip(<任务号>): <名>；-Force 门禁只查主分支、HEAD 和分支（主控自己的改动），测试改名照常记下
 #   squash    -MessageFile <文件> [-Onto <提交>]
 #             留备份分支 agent/<任务号>-wip，把 -Onto（默认基线）之后的提交压成一个，并核对树不变
 #   status    只读打印卡的摘要（base/head/squashed、主分支、工作树、未提交改动）、派发与测试明细和各轮记录草稿
