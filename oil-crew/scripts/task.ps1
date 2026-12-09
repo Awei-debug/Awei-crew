@@ -70,7 +70,8 @@ $templates  = Join-Path $skillRoot 'templates'
 $wt         = Join-Path $Root "wt\$Task"
 $dir        = Join-Path $Root "tasks\$Task"
 $branch     = "agent/$Task"
-$stateFile  = Join-Path $dir 'state.json'
+$stateFile     = Join-Path $dir 'state.json'
+$stateLockFile = Join-Path $dir 'state.json.lock'
 $card       = Join-Path $dir 'card.md'
 $textFile   = '\.(py|md|json|jsonl|ps1|txt|toml|ya?ml|svg|sh|cfg|ini)$'
 
@@ -150,13 +151,145 @@ function Get-MessagePayload($Message) {
     if ($p -is [hashtable]) { $p } else { @{} }
 }
 
-function Read-State {
-    if (-not (Test-Path -LiteralPath $stateFile)) { throw "没有 ${stateFile}：先运行 start" }
-    Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+function Get-RootException([System.Exception]$Ex) {
+    if ($Ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $Ex.InnerException) {
+        return $Ex.InnerException
+    }
+    $Ex
 }
 
-function Save-State($State) {
-    $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $stateFile -Encoding utf8NoBOM
+function Get-LockWaitMs {
+    $raw = $env:OIL_CREW_LOCK_WAIT_MS
+    if ([string]::IsNullOrWhiteSpace($raw)) { return 10000 }
+    $val = 0
+    if ([int]::TryParse($raw.Trim(), [ref]$val) -and $val -ge 0) { return $val }
+    throw "OIL_CREW_LOCK_WAIT_MS 必须是非负整数：$raw"
+}
+
+function Read-StateFrom([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "没有 ${Path}：先运行 start" }
+    $maxRetries = 5
+    for ($attempt = 0; $attempt -le $maxRetries; $attempt++) {
+        try {
+            $fs = [System.IO.FileStream]::new(
+                $Path,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read,
+                ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+            )
+            try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.UTF8Encoding]::new($false), $true)
+                try {
+                    $raw = $sr.ReadToEnd()
+                } finally {
+                    $sr.Dispose()
+                }
+            } finally {
+                $fs.Dispose()
+            }
+            return ($raw | ConvertFrom-Json -AsHashtable)
+        } catch {
+            $ex = Get-RootException $_.Exception
+            $retryable = ($ex -is [System.IO.IOException] -and $ex -isnot [System.IO.FileNotFoundException] -and $ex -isnot [System.IO.DirectoryNotFoundException]) -or ($ex -is [System.UnauthorizedAccessException])
+            if (-not $retryable -or $attempt -eq $maxRetries) { throw }
+            [System.Threading.Thread]::Sleep(10)
+        }
+    }
+}
+
+function Read-State {
+    Read-StateFrom $stateFile
+}
+
+function Acquire-StateLock([int]$WaitMs) {
+    $lockDir = Split-Path -Parent $stateLockFile
+    if (-not (Test-Path -LiteralPath $lockDir)) {
+        New-Item -ItemType Directory -Force -Path $lockDir | Out-Null
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $sleepMs = 20
+    while ($true) {
+        try {
+            return [System.IO.File]::Open(
+                $stateLockFile,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+        } catch {
+            $ex = Get-RootException $_.Exception
+            $isContention = ($ex -is [System.IO.IOException]) -and ($ex.HResult -eq -2147024864 -or $ex.HResult -eq -2147024863)
+            if (-not $isContention) { throw }
+            $remaining = $WaitMs - $sw.ElapsedMilliseconds
+            if ($remaining -le 0) { return $null }
+            [System.Threading.Thread]::Sleep([Math]::Min($sleepMs, [int]$remaining))
+        }
+    }
+}
+
+function Write-StateAtomic($State) {
+    $json = ($State | ConvertTo-Json -Depth 5) + [Environment]::NewLine
+    $tmpFile = Join-Path $dir ('state.json.tmp.' + [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($tmpFile, $json, [System.Text.UTF8Encoding]::new($false))
+        $maxRetries = 15
+        for ($attempt = 0; $attempt -le $maxRetries; $attempt++) {
+            try {
+                [System.IO.File]::Move($tmpFile, $stateFile, $true)
+                return
+            } catch {
+                $ex = Get-RootException $_.Exception
+                $retryable = ($ex -is [System.IO.IOException] -and $ex -isnot [System.IO.DirectoryNotFoundException] -and $ex -isnot [System.IO.PathTooLongException]) -or ($ex -is [System.UnauthorizedAccessException])
+                if (-not $retryable -or $attempt -eq $maxRetries) { throw }
+                [System.Threading.Thread]::Sleep(20)
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpFile) {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Update-State {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Mutate,
+        [switch]$CreateNew,
+        [string]$WriteFailedContext = ''
+    )
+    $lockWait = Get-LockWaitMs
+    $lockStream = $null
+    $lockTimedOut = $false
+    $lockWriteErr = $null
+    try {
+        $lockStream = Acquire-StateLock $lockWait
+        if ($null -eq $lockStream) {
+            $lockTimedOut = $true
+        } else {
+            if ($CreateNew) {
+                if (Test-Path -LiteralPath $stateFile) { throw "$stateFile 已经存在" }
+                $latestState = [ordered]@{}
+            } else {
+                $latestState = Read-State
+            }
+            $null = & $Mutate $latestState
+            Write-StateAtomic $latestState
+        }
+    } catch {
+        $lockWriteErr = $_.Exception.Message
+    } finally {
+        if ($null -ne $lockStream) { $lockStream.Dispose() }
+    }
+    if ($lockTimedOut) {
+        "STATE_LOCK_TIMEOUT $stateLockFile"
+        if ($WriteFailedContext) { "STATE_WRITE_FAILED $WriteFailedContext" }
+        exit 2
+    }
+    if ($null -ne $lockWriteErr) {
+        "ERROR $lockWriteErr"
+        if ($WriteFailedContext) { "STATE_WRITE_FAILED $WriteFailedContext" }
+        exit 2
+    }
 }
 
 function Format-ShortSha([object]$Sha) {
@@ -509,6 +642,8 @@ try {
         }
     }
 
+    if ($Command -in @('start', 'run', 'dispatch', 'collect', 'test', 'snapshot', 'squash')) { $null = Get-LockWaitMs }
+
     switch ($Command) {
     'start' {
         if (Test-Path -LiteralPath $wt) { throw "$wt 已经存在" }
@@ -517,7 +652,14 @@ try {
         $base = @(Invoke-Git @('-C', $Repo, 'rev-parse', "refs/heads/$mainBranch"))[0]
         foreach ($d in 'logs', 'checks', 'prompts') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $d) | Out-Null }
         Invoke-Git @('-C', $Repo, 'worktree', 'add', '-b', $branch, $wt, $base) | Out-Null
-        Save-State ([ordered]@{ task = $Task; base = $base; head = $base; snapshots = @(); sessions = [ordered]@{} })
+        Update-State -CreateNew -Mutate {
+            param($latestState)
+            $latestState.task = $Task
+            $latestState.base = $base
+            $latestState.head = $base
+            $latestState.snapshots = @()
+            $latestState.sessions = [ordered]@{}
+        }
         if (-not (Test-Path -LiteralPath $card)) { Copy-Item -LiteralPath (Join-Path $templates 'task-card.md') -Destination $card }
         "STARTED $Task base=$($base.Substring(0, 7)) worktree=$wt"
         '下一步：填好任务卡（含 ```allow 代码块）' + $card + '，再用 test -Name base 记下基线结果'
@@ -624,7 +766,15 @@ try {
             if ($m.Count) { $m[0].Substring($Key.Length + 1) } else { '' }
         }
         $sid = Get-Field 'session_id'
-        if ($sid -and $sid -ne 'None') { $s.sessions[$Runner] = $sid; Save-State $s }
+        if ($sid -and $sid -ne 'None') {
+            Update-State -Mutate {
+                param($latestState)
+                if (-not $latestState.Contains('sessions') -or $latestState.sessions -isnot [System.Collections.IDictionary]) {
+                    $latestState.sessions = [ordered]@{}
+                }
+                $latestState.sessions[$Runner] = $sid
+            }
+        }
         if ($runOk) {
             $rv = Get-Field 'review_verdict'
             "$($parsed[-1]) $Runner ${secs}s session=$sid" + $(if ($rv) { " review=$rv" } else { '' })
@@ -665,7 +815,7 @@ try {
         $crossTask = $sourceTask -ne $Task
         if ($Resume -or $ResumeFrom) {
             $srcFile = Join-Path $Root "tasks\$sourceTask\state.json"
-            $src = if (Test-Path -LiteralPath $srcFile) { Get-Content -LiteralPath $srcFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+            $src = if (Test-Path -LiteralPath $srcFile) { Read-StateFrom $srcFile }
             if ($src.orca.last -is [hashtable]) { $prev = [string]$src.orca.last[$Runner] }
             $previousRun = if ($prev -and $src.orca.runs -is [hashtable]) {
                 $src.orca.runs.Values | Where-Object { $_.dispatch -ceq $prev } | Select-Object -First 1
@@ -734,17 +884,30 @@ try {
             exit 1
         }
         $id = [string]$res.dispatchId
-        if (-not $s.Contains('orca')) { $s.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} } }
+        $runId = [string]$res.runId
+        $startedAt = (Get-Date).ToUniversalTime().ToString('o')
         $runInfo = [ordered]@{
-            runner = $Runner; role = $role; dispatch = $id; run = [string]$res.runId
-            started = (Get-Date).ToUniversalTime().ToString('o'); model = $modelId; effort = $effortLevel
+            runner = $Runner; role = $role; dispatch = $id; run = $runId
+            started = $startedAt; model = $modelId; effort = $effortLevel
         }
         if ($prev) { $runInfo.resumed_from = $sourceTask }
         if ($oldWt) { $runInfo.old_worktree = $oldWt }
-        $s.orca.last[$Runner] = $id
-        $s.orca.runs[$Name] = $runInfo
-        Save-State $s
-        "DISPATCHED $Name $Runner dispatch=$id run=$($res.runId)" + $(if ($prev) { " resumed_from=$prev" } else { '' })
+        Update-State -WriteFailedContext "dispatch $id" -Mutate {
+            param($latestState)
+            if (-not $latestState.Contains('orca') -or $latestState.orca -isnot [System.Collections.IDictionary]) {
+                $latestState.orca = [ordered]@{ last = [ordered]@{}; runs = [ordered]@{} }
+            } else {
+                if (-not $latestState.orca.Contains('last') -or $latestState.orca.last -isnot [System.Collections.IDictionary]) {
+                    $latestState.orca.last = [ordered]@{}
+                }
+                if (-not $latestState.orca.Contains('runs') -or $latestState.orca.runs -isnot [System.Collections.IDictionary]) {
+                    $latestState.orca.runs = [ordered]@{}
+                }
+            }
+            $latestState.orca.last[$Runner] = $id
+            $latestState.orca.runs[$Name] = $runInfo
+        }
+        "DISPATCHED $Name $Runner dispatch=$id run=$runId" + $(if ($prev) { " resumed_from=$prev" } else { '' })
         "下一步：结束本轮，等 Orca 唤醒后运行 collect -Name $Name"
     }
     'collect' {
@@ -848,16 +1011,28 @@ try {
             $secondsVal = [long](([datetime]$done.created_at).ToUniversalTime() - ([datetime]$info.started).ToUniversalTime()).TotalSeconds
             $secs = " ${secondsVal}s"
         } catch { }
+        $r = Invoke-Check -Label $Name -Mode $(if ($role -eq 'review') { 'readonly' } else { 'scope' })
+        Update-State -Mutate {
+            param($latestState)
+            $latestInfo = if (
+                $latestState.Contains('orca') -and $latestState.orca -is [System.Collections.IDictionary] -and
+                $latestState.orca.Contains('runs') -and $latestState.orca.runs -is [System.Collections.IDictionary] -and
+                $latestState.orca.runs.Contains($Name) -and $latestState.orca.runs[$Name] -is [System.Collections.IDictionary]
+            ) {
+                $latestState.orca.runs[$Name]
+            } else {
+                $null
+            }
+            if (-not $latestInfo) { throw "state.json 里没有 $Name 的 Orca dispatch：先 dispatch" }
+            if ($null -ne $endedAt) { $latestInfo.ended = $endedAt } elseif ($latestInfo.Contains('ended')) { $null = $latestInfo.Remove('ended') }
+            if ($null -ne $secondsVal) { $latestInfo.seconds = $secondsVal } elseif ($latestInfo.Contains('seconds')) { $null = $latestInfo.Remove('seconds') }
+            $latestInfo.outcome = $outcome
+            if ($role -eq 'review' -and $verdict) { $latestInfo.verdict = $verdict } elseif ($latestInfo.Contains('verdict')) { $null = $latestInfo.Remove('verdict') }
+            $latestInfo.check = $r.Summary
+        }
         "$(if ($ok) { 'COLLECT_OK' } else { 'COLLECT_FAILED' }) $Name $rnr dispatch=$id outcome=$outcome$secs" + $(if ($verdict) { " review=$verdict" } else { '' })
         "  output: $reportPath"
         $notes
-        $r = Invoke-Check -Label $Name -Mode $(if ($role -eq 'review') { 'readonly' } else { 'scope' })
-        if ($null -ne $endedAt) { $info.ended = $endedAt } elseif ($info.Contains('ended')) { $info.Remove('ended') }
-        if ($null -ne $secondsVal) { $info.seconds = $secondsVal } elseif ($info.Contains('seconds')) { $info.Remove('seconds') }
-        $info.outcome = $outcome
-        if ($role -eq 'review' -and $verdict) { $info.verdict = $verdict } elseif ($info.Contains('verdict')) { $info.Remove('verdict') }
-        $info.check = $r.Summary
-        Save-State $s
         $r.Lines
         if (-not ($ok -and $r.Ok)) { exit 1 }
     }
@@ -902,15 +1077,19 @@ try {
         } else {
             $line = if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）" }
         }
-        $s = Read-State
-        if (-not $s.Contains('tests') -or $s.tests -isnot [System.Collections.IDictionary]) { $s.tests = [ordered]@{} }
-        $s.tests[$Name] = [ordered]@{
+        $testEntry = [ordered]@{
             passed  = ($code -eq 0)
             summary = $line
             seconds = $secs
             ended   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         }
-        Save-State $s
+        Update-State -Mutate {
+            param($latestState)
+            if (-not $latestState.Contains('tests') -or $latestState.tests -isnot [System.Collections.IDictionary]) {
+                $latestState.tests = [ordered]@{}
+            }
+            $latestState.tests[$Name] = $testEntry
+        }
         $line
         if ($code -ne 0) { exit 1 }
     }
@@ -925,11 +1104,18 @@ try {
         Invoke-Git @('-C', $wt, 'add', '-A') | Out-Null
         Invoke-Git @('-C', $wt, 'commit', '-q', '-m', "wip(${Task}): $Name") | Out-Null
         $sha = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
-        $s.head = $sha
         $snap = [ordered]@{ name = $Name; sha = $sha }
         if ($r.Renamed.Count) { $snap.renamed = [string[]]@($r.Renamed) }
-        $s.snapshots = @($s.snapshots) + @($snap)
-        Save-State $s
+        Update-State -WriteFailedContext "snapshot $sha" -Mutate {
+            param($latestState)
+            $existingSnaps = @()
+            if ($latestState.Contains('snapshots') -and $null -ne $latestState.snapshots) {
+                $existingSnaps = @($latestState.snapshots)
+            }
+            if (@($existingSnaps | Where-Object { $_.name -eq $Name }).Count) { throw "快照名 $Name 已经用过" }
+            $latestState.head = $sha
+            $latestState.snapshots = @($existingSnaps) + @($snap)
+        }
         "SNAPSHOT $Name $($sha.Substring(0, 7))"
     }
     'squash' {
@@ -957,9 +1143,11 @@ try {
         $sha = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD'))[0]
         $newTree = @(Invoke-Git @('-C', $wt, 'rev-parse', 'HEAD^{tree}'))[0]
         if ($newTree -ne $tree) { throw "压缩后的树 $newTree 和压缩前的 $tree 不一样；原来的提交链在 $wip" }
-        $s.head = $sha
-        $s.squashed = $sha
-        Save-State $s
+        Update-State -WriteFailedContext "squash $sha" -Mutate {
+            param($latestState)
+            $latestState.head = $sha
+            $latestState.squashed = $sha
+        }
         $qRepo = Quote-PsSingle $Repo
         $qWt = Quote-PsSingle $wt
         $qMain = Quote-PsSingle $mainBranch

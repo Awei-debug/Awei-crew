@@ -24,6 +24,7 @@
 - `orca.runs[<名>]` 总会记录 `model` 和 `effort`：`model` 一定有值（更早的旧记录里可能是空串），`effort` 没有固定值也没传时记空串。续接时沿用来源记录里的值，并用 `resumed_from` 记来源卡号。跨卡时用 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。跨卡发出的正文存 `logs\<名>.sent.md`。
 - **输出：** 除 `status` 外，每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
+- **状态锁与原子写入：** 写 `state.json` 时先独占打开同目录 `state.json.lock` 再读改写并原子替换（`status` 不加锁）；环境变量 `OIL_CREW_LOCK_WAIT_MS` 可设等锁超时上限（默认 `10000` 毫秒，只用于测试缩短等待）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
 - **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从上一轮快照后起各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
@@ -32,6 +33,8 @@
 | `RESUME_REFUSED` | 续接记录或字段缺失、角色/模型/强度不同，或尝试跨卡续接审查会话。脚本在调用 Orca 和写状态前退出 |
 | `WRONG_GIT_ROOT` | 开发报告首个非空行里的 Git 根目录和本卡工作树不同，按斜杠统一、忽略大小写和末尾斜杠后比对。跨卡派发当轮的报告缺路径时只提示 |
 | `OLD_WORKTREE_CHANGED` | `old_worktree` 记录的旧工作树仍存在，且 `git status --porcelain` 报告有改动。旧目录还在但已无法确认为工作树根目录时只提示 |
+| `STATE_LOCK_TIMEOUT` | 等 `state.json.lock` 超时，`state.json` 保持原样并退出（退出码 2） |
+| `STATE_WRITE_FAILED` | `snapshot` / `squash` 已提交或 `dispatch` 已派出 worker 后写 `state.json` 失败（等锁超时或替换重试用完），不回滚外部操作。恢复：先确认这张卡没有别的命令在跑，再按这一行给出的提交号或 dispatch id 手工补 `state.json` 里对应的字段（`snapshot` 补 `head` 和 `snapshots`，`dispatch` 补 `orca.runs.<名>` 和 `orca.last`，其中除 dispatch id 外的 `runner`、`role`、`run`、`model`、`effort`、`started` 以及续接时的 `resumed_from`、`old_worktree` 从回执 `logs\<名>.dispatch.json` 和当时的派发参数补，`squash` 补 `head` 和 `squashed`）；不要重跑 `snapshot`/`dispatch`/`squash` 原命令，换个名字重派会多派一个 worker。另：`collect` 存好报告后若写状态失败（`STATE_LOCK_TIMEOUT` 或 `ERROR`），`status` 会把它当成已收集，但状态里没有 `outcome` 和检查结果；故障解除后用同一个 `-Name` 重跑 `collect` 即可（`collect` 允许同名重跑，会覆盖报告并补写状态） |
 
 ## 项目配置（`crew.json`）
 

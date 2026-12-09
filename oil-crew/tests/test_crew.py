@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -40,6 +41,7 @@ def _clean_env(home_dir: Path, extra: dict[str, str] | None = None, path_overrid
         "OIL_DELEGATE_HC",
         "OIL_DELEGATE_HC_BIN",
         "OIL_DELEGATE_HC_NAME",
+        "OIL_CREW_LOCK_WAIT_MS",
         "PYTHONUTF8",
         "PYTHONIOENCODING",
     ):
@@ -3303,6 +3305,566 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
         self.assertIn("SQUASHED", r_good.stdout)
         self.assertEqual(_git(wt, ["log", "-1", "--format=%B"], env).strip(), "T01: summary line\n\nDetailed body line.")
+
+    _LOCK_HELPER_CODE = r"""
+import ctypes, json, os, sys
+from pathlib import Path
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+]
+k32.CreateFileW.restype = ctypes.c_void_p
+k32.CloseHandle.argtypes = [ctypes.c_void_p]
+k32.CloseHandle.restype = ctypes.c_int
+
+target_path = sys.argv[1]
+mode = sys.argv[2]
+Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+if mode == "hold_state_read":
+    h = k32.CreateFileW(target_path, 0x80000000, 1, None, 3, 0x80, None)
+else:
+    h = k32.CreateFileW(target_path, 0xC0000000, 0, None, 4, 0x80, None)
+
+invalid = ctypes.c_void_p(-1).value
+if not h or h == invalid:
+    sys.stderr.write(f"CreateFileW failed: {ctypes.get_last_error()}\n")
+    sys.exit(2)
+
+sys.stdout.write("LOCKED\n")
+sys.stdout.flush()
+
+try:
+    for line in sys.stdin:
+        cmd = line.strip()
+        if cmd.startswith("WRITE_STATE:"):
+            payload = json.loads(cmd[len("WRITE_STATE:"):])
+            sp = Path(payload["state_path"])
+            data = json.loads(sp.read_text(encoding="utf-8"))
+            data[payload["key"]] = payload["value"]
+            tmp = sp.with_name("state.json.helper.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, sp)
+            sys.stdout.write("WRITTEN\n")
+            sys.stdout.flush()
+        elif cmd == "RELEASE":
+            break
+finally:
+    k32.CloseHandle(h)
+sys.stdout.write("RELEASED\n")
+sys.stdout.flush()
+"""
+
+    def _start_lock_holder(self, target_path: Path, env: dict[str, str], mode: str = "hold_lock") -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-c", self._LOCK_HELPER_CODE, str(target_path), mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+
+        def _cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.addCleanup(_cleanup_proc)
+        ready = proc.stdout.readline().strip()
+        if ready != "LOCKED":
+            stderr = proc.stderr.read()
+            self.fail(f"lock holder failed to start ({ready!r}): {stderr}")
+        return proc
+
+    def _release_lock_holder(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
+            proc.stdin.write("RELEASE\n")
+            proc.stdin.flush()
+            out = proc.stdout.readline().strip()
+            self.assertEqual(out, "RELEASED")
+            proc.wait(timeout=5)
+
+    def test_state_lock_waits_and_merges_concurrent_write(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        lock_path = t1_dir / "state.json.lock"
+        done_flag = tool_dir / "test_done.flag"
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        holder = self._start_lock_holder(lock_path, env)
+        before_bytes = state_path.read_bytes()
+
+        task_proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "r1", "-Root", str(tool_dir)],
+            cwd=str(tool_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not done_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not finish before deadline")
+                time.sleep(0.02)
+            time.sleep(0.35)
+            self.assertIsNone(task_proc.poll(), "task.ps1 should wait while lock is held")
+            self.assertEqual(state_path.read_bytes(), before_bytes)
+
+            payload = json.dumps({"state_path": str(state_path), "key": "helper_note", "value": "written_while_locked"})
+            holder.stdin.write(f"WRITE_STATE:{payload}\n")
+            holder.stdin.flush()
+            self.assertEqual(holder.stdout.readline().strip(), "WRITTEN")
+            self._release_lock_holder(holder)
+
+            stdout, stderr = task_proc.communicate(timeout=15)
+            self.assertEqual(task_proc.returncode, 0, stdout + stderr)
+            self.assertIn("TEST_OK", stdout)
+        finally:
+            if task_proc.poll() is None:
+                task_proc.kill()
+                task_proc.wait(timeout=5)
+
+        final_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_state.get("helper_note"), "written_while_locked")
+        self.assertIs(final_state["tests"]["r1"]["passed"], True)
+        self.assertTrue(lock_path.exists(), "lock file must persist and not be deleted")
+
+    def test_collect_dispatch_and_run_preserve_concurrent_state_updates(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        env = _clean_env(base / "home", extra={"FAKE_ORCA_DIR": str(orca_dir), "FAKE_ORCA_FAIL": ""})
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        self.assertEqual(task("prompt", "-Template", "dev", "-Name", "r1-dev").returncode, 0)
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "print(\'SUITE core ran=1 failed=0 skipped=0 seconds=0.1 OK\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        def _ps_single(val: object) -> str:
+            return "'" + str(val).replace("'", "''") + "'"
+
+        orig_orca = base / "fake-orca.ps1"
+        hook_orca = base / "fake-orca-concurrent.ps1"
+        hook_orca_src = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$all = @($args)\n"
+            f"$taskPs1 = {_ps_single(TASK_PS1)}\n"
+            f"$toolDir = {_ps_single(tool_dir)}\n"
+            f"$orig = {_ps_single(orig_orca)}\n"
+            "if ($all[1] -eq 'worker-start') {\n"
+            "    $tOut = & pwsh -NoProfile -File $taskPs1 test -Task T01 -Name during_dispatch -Root $toolDir 2>&1\n"
+            "    if ($LASTEXITCODE -ne 0) { throw \"concurrent test during worker-start failed: $($tOut -join ' ')\" }\n"
+            "} elseif ($all[1] -eq 'inbox') {\n"
+            "    $tOut = & pwsh -NoProfile -File $taskPs1 test -Task T01 -Name during_collect -Root $toolDir 2>&1\n"
+            "    if ($LASTEXITCODE -ne 0) { throw \"concurrent test during inbox failed: $($tOut -join ' ')\" }\n"
+            "}\n"
+            "& $orig @all\n"
+            "exit $LASTEXITCODE\n"
+        )
+        _write_lf(hook_orca, hook_orca_src)
+
+        r_disp = _run_pwsh(
+            TASK_PS1,
+            ["dispatch", "-Runner", "agy", "-Name", "r1-dev", "-Task", "T01", "-Root", str(tool_dir), "-Orca", str(hook_orca)],
+            base,
+            env,
+        )
+        self.assertEqual(r_disp.returncode, 0, r_disp.stdout + r_disp.stderr)
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["orca"]["runs"]["r1-dev"]["dispatch"], "ctx_antigravity")
+        self.assertIs(state["tests"]["during_dispatch"]["passed"], True)
+
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 done", "done")])
+        r_coll = _run_pwsh(
+            TASK_PS1,
+            ["collect", "-Name", "r1-dev", "-Task", "T01", "-Root", str(tool_dir), "-Orca", str(hook_orca)],
+            base,
+            env,
+        )
+        self.assertEqual(r_coll.returncode, 0, r_coll.stdout + r_coll.stderr)
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["orca"]["runs"]["r1-dev"]["outcome"], "succeeded")
+        self.assertEqual(state["orca"]["runs"]["r1-dev"]["check"], "CHECK_OK")
+        self.assertIs(state["tests"]["during_dispatch"]["passed"], True)
+        self.assertIs(state["tests"]["during_collect"]["passed"], True)
+
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        base_delegate = base / "fake-delegate.ps1"
+        _write_lf(base_delegate, FAKE_DELEGATE_PS1)
+        hook_delegate = base / "fake-delegate-concurrent.ps1"
+        hook_delegate_src = (
+            "param(\n"
+            "    [Parameter(Mandatory)][string]$Runner,\n"
+            "    [Parameter(Mandatory)][string]$Workspace,\n"
+            "    [Parameter(Mandatory)][string]$PromptFile,\n"
+            "    [string]$Mode = 'write',\n"
+            "    [string]$Session = '',\n"
+            "    [int]$GuardMinutes = 60,\n"
+            "    [string]$Root = (Get-Location).Path\n"
+            ")\n"
+            f"$taskPs1 = {_ps_single(TASK_PS1)}\n"
+            f"$baseDel = {_ps_single(base_delegate)}\n"
+            "$tOut = & pwsh -NoProfile -File $taskPs1 test -Task T01 -Name during_run -Root $Root 2>&1\n"
+            "if ($LASTEXITCODE -ne 0) { throw \"concurrent test during run failed: $($tOut -join ' ')\" }\n"
+            "& $baseDel @PSBoundParameters\n"
+            "exit $LASTEXITCODE\n"
+        )
+        _write_lf(hook_delegate, hook_delegate_src)
+        r_run = _run_pwsh(
+            TASK_PS1,
+            ["run", "-Task", "T01", "-Runner", "codex", "-Name", "r1-review", "-Root", str(tool_dir), "-Delegate", str(hook_delegate)],
+            base,
+            dict(env, FAKE_DELEGATE_ACTION="codex_r1"),
+        )
+        self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["sessions"]["codex"], "codex-sess-1")
+        self.assertIs(state["tests"]["during_run"]["passed"], True)
+
+        # Also check squash preserves concurrent state updates
+        msg_file = t1_dir / "squash-msg.txt"
+        _write_lf(msg_file, "T01: concurrent test\n")
+        state["squash_concurrent"] = "preserved"
+        _write_lf(t1_dir / "state.json", json.dumps(state, indent=2))
+        r_sq = task("squash", "-MessageFile", str(msg_file))
+        self.assertEqual(r_sq.returncode, 0, r_sq.stdout + r_sq.stderr)
+        final_state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(final_state.get("squash_concurrent"), "preserved")
+        self.assertEqual(final_state["head"], final_state["squashed"])
+
+    def test_state_lock_released_when_holder_killed(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        lock_path = t1_dir / "state.json.lock"
+        done_flag = tool_dir / "kill_done.flag"
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        holder = self._start_lock_holder(lock_path, env)
+        task_proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "after-kill", "-Root", str(tool_dir)],
+            cwd=str(tool_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not done_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not finish before deadline")
+                time.sleep(0.02)
+            time.sleep(0.15)
+            self.assertIsNone(task_proc.poll(), "task.ps1 should wait while holder is alive")
+
+            t_kill = time.monotonic()
+            holder.kill()
+            holder.wait(timeout=5)
+            stdout, stderr = task_proc.communicate(timeout=10)
+            elapsed = time.monotonic() - t_kill
+            self.assertEqual(task_proc.returncode, 0, stdout + stderr)
+            self.assertIn("TEST_OK", stdout)
+            self.assertLess(elapsed, 5.0, "task.ps1 should acquire lock promptly after holder is killed")
+        finally:
+            if task_proc.poll() is None:
+                task_proc.kill()
+                task_proc.wait(timeout=5)
+
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIs(state["tests"]["after-kill"]["passed"], True)
+        self.assertTrue(lock_path.exists())
+
+    def test_state_lock_timeout_and_snapshot_dispatch_write_failed(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+
+        wt1 = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        t2_dir = tool_dir / "tasks" / "T02"
+        card1 = t1_dir / "card.md"
+        _write_lf(card1, card1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 99\n")
+
+        t1_state_before = (t1_dir / "state.json").read_bytes()
+        t2_state_before = (t2_dir / "state.json").read_bytes()
+        commits_before = int(_git(wt1, ["rev-list", "--count", "HEAD"], env))
+
+        holder1 = self._start_lock_holder(t1_dir / "state.json.lock", env)
+        short_wait = {"OIL_CREW_LOCK_WAIT_MS": "120"}
+
+        t0 = time.monotonic()
+        r_test = task("test", "-Name", "timeout_test", task_id="T01", extra_env=short_wait)
+        elapsed_test = time.monotonic() - t0
+        self.assertLess(elapsed_test, 5.0, f"short lock wait should finish well under 10s, took {elapsed_test:.2f}s")
+        self.assertNotEqual(r_test.returncode, 0)
+        self.assertIn(f"STATE_LOCK_TIMEOUT {t1_dir / 'state.json.lock'}", r_test.stdout)
+        self.assertEqual((t1_dir / "state.json").read_bytes(), t1_state_before)
+
+        t0 = time.monotonic()
+        r_snap = task("snapshot", "-Name", "r1", task_id="T01", extra_env=short_wait)
+        elapsed_snap = time.monotonic() - t0
+        self.assertLess(elapsed_snap, 5.0, f"short lock wait should finish well under 10s, took {elapsed_snap:.2f}s")
+        self.assertNotEqual(r_snap.returncode, 0)
+        self.assertIn(f"STATE_LOCK_TIMEOUT {t1_dir / 'state.json.lock'}", r_snap.stdout)
+        self.assertEqual((t1_dir / "state.json").read_bytes(), t1_state_before)
+        new_sha = _git(wt1, ["rev-parse", "HEAD"], env)
+        self.assertEqual(int(_git(wt1, ["rev-list", "--count", "HEAD"], env)), commits_before + 1)
+        self.assertIn(f"STATE_WRITE_FAILED snapshot {new_sha}", r_snap.stdout)
+
+        self._release_lock_holder(holder1)
+        r_snap_again = task("snapshot", "-Name", "r1", task_id="T01")
+        self.assertNotEqual(r_snap_again.returncode, 0)
+        self.assertIn("HEAD_MOVED", r_snap_again.stdout)
+        self.assertEqual(int(_git(wt1, ["rev-list", "--count", "HEAD"], env)), commits_before + 1)
+        self.assertEqual((t1_dir / "state.json").read_bytes(), t1_state_before)
+
+        # Dispatch timeout after Orca worker-start succeeds -> STATE_LOCK_TIMEOUT + STATE_WRITE_FAILED dispatch <id>
+        p2 = t2_dir / "prompts" / "r1-dev.md"
+        _write_lf(p2, "T02 dev prompt\n")
+        holder2 = self._start_lock_holder(t2_dir / "state.json.lock", env)
+        t0 = time.monotonic()
+        r_disp = task("dispatch", "-Runner", "agy", "-Name", "r1-dev", task_id="T02", extra_env=short_wait)
+        elapsed_disp = time.monotonic() - t0
+        self.assertLess(elapsed_disp, 5.0, f"short lock wait should finish well under 10s, took {elapsed_disp:.2f}s")
+        self.assertNotEqual(r_disp.returncode, 0)
+        self.assertIn(f"STATE_LOCK_TIMEOUT {t2_dir / 'state.json.lock'}", r_disp.stdout)
+        self.assertIn("STATE_WRITE_FAILED dispatch ctx_antigravity", r_disp.stdout)
+        self.assertEqual((t2_dir / "state.json").read_bytes(), t2_state_before)
+        self._release_lock_holder(holder2)
+
+        # Verify tools.md documents OIL_CREW_LOCK_WAIT_MS, STATE_LOCK_TIMEOUT, and STATE_WRITE_FAILED recovery
+        tools_text = (REFERENCES_DIR / "tools.md").read_text(encoding="utf-8")
+        self.assertIn("OIL_CREW_LOCK_WAIT_MS", tools_text)
+        self.assertIn("STATE_LOCK_TIMEOUT", tools_text)
+        self.assertIn("STATE_WRITE_FAILED", tools_text)
+        self.assertIn("orca.runs.<名>", tools_text)
+        self.assertIn("orca.last", tools_text)
+
+    def test_state_atomic_replace_retries_and_write_failed_on_exhaustion(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        lock_path = t1_dir / "state.json.lock"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+
+        done_flag = tool_dir / "retry_done.flag"
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        # Part A: brief reader handle on state.json is tolerated by atomic replacement retries
+        lock_holder = self._start_lock_holder(lock_path, env)
+        state_reader = self._start_lock_holder(state_path, env, mode="hold_state_read")
+        task_proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "retry_ok", "-Root", str(tool_dir)],
+            cwd=str(tool_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not done_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not finish before deadline")
+                time.sleep(0.02)
+            time.sleep(0.15)
+            self._release_lock_holder(lock_holder)
+            time.sleep(0.06)
+            self.assertIsNone(task_proc.poll(), "task.ps1 should be retrying atomic replace while state.json is open")
+            self._release_lock_holder(state_reader)
+            stdout, stderr = task_proc.communicate(timeout=10)
+            self.assertEqual(task_proc.returncode, 0, stdout + stderr)
+            self.assertIn("TEST_OK", stdout)
+        finally:
+            if task_proc.poll() is None:
+                task_proc.kill()
+                task_proc.wait(timeout=5)
+        self.assertIs(json.loads(state_path.read_text(encoding="utf-8"))["tests"]["retry_ok"]["passed"], True)
+
+        # Part B: persistent unreplaceable state.json exhausts replace retries on snapshot, emits STATE_WRITE_FAILED, cleans temp file, releases lock
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 123\n")
+        state_before = state_path.read_bytes()
+        persistent_reader = self._start_lock_holder(state_path, env, mode="hold_state_read")
+        r_snap = task("snapshot", "-Name", "r1")
+        self._release_lock_holder(persistent_reader)
+
+        self.assertNotEqual(r_snap.returncode, 0)
+        self.assertNotIn("STATE_LOCK_TIMEOUT", r_snap.stdout)
+        new_sha = _git(wt, ["rev-parse", "HEAD"], env)
+        self.assertIn(f"STATE_WRITE_FAILED snapshot {new_sha}", r_snap.stdout)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(list(t1_dir.glob("state.json.tmp*")), [])
+        # Lock must be released after write error
+        probe_holder = self._start_lock_holder(lock_path, env)
+        self._release_lock_holder(probe_holder)
+
+    def test_state_atomic_replace_changes_inode_without_leftover_tmp(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "print(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        ino_before_test = os.stat(state_path).st_ino
+        self.assertGreater(ino_before_test, 0)
+
+        r_test = task("test", "-Name", "atomic_ino")
+        self.assertEqual(r_test.returncode, 0, r_test.stdout + r_test.stderr)
+        ino_after_test = os.stat(state_path).st_ino
+        self.assertGreater(ino_after_test, 0)
+        self.assertNotEqual(
+            ino_after_test,
+            ino_before_test,
+            "state.json file identity (st_ino) must change after atomic replacement",
+        )
+        self.assertEqual(list(t1_dir.glob("state.json.tmp*")), [])
+
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 7\n")
+        r_snap = task("snapshot", "-Name", "r1")
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        ino_after_snap = os.stat(state_path).st_ino
+        self.assertNotEqual(
+            ino_after_snap,
+            ino_after_test,
+            "snapshot must atomically replace state.json instead of overwriting in place",
+        )
+        self.assertEqual(list(t1_dir.glob("state.json.tmp*")), [])
+
+    def test_state_clean_env_strips_lock_wait_ms_unless_explicit(self):
+        base = self.make_temp_dir()
+        prev_existed = "OIL_CREW_LOCK_WAIT_MS" in os.environ
+        prev_val = os.environ.get("OIL_CREW_LOCK_WAIT_MS")
+        os.environ["OIL_CREW_LOCK_WAIT_MS"] = "50"
+        try:
+            cleaned = _clean_env(base / "home")
+            self.assertNotIn("OIL_CREW_LOCK_WAIT_MS", cleaned)
+            explicit = _clean_env(base / "home", extra={"OIL_CREW_LOCK_WAIT_MS": "120"})
+            self.assertEqual(explicit.get("OIL_CREW_LOCK_WAIT_MS"), "120")
+        finally:
+            if prev_existed and prev_val is not None:
+                os.environ["OIL_CREW_LOCK_WAIT_MS"] = prev_val
+            else:
+                os.environ.pop("OIL_CREW_LOCK_WAIT_MS", None)
+
+    def test_collect_state_lock_timeout_recovery_and_tools_docs(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        lock_path = t1_dir / "state.json.lock"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        self.assertEqual(task("prompt", "-Template", "dev", "-Name", "r1-dev").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "agy", "-Name", "r1-dev").returncode, 0)
+
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 5\n")
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 done", "first report body")])
+
+        state_before = state_path.read_bytes()
+        holder = self._start_lock_holder(lock_path, env)
+        t0 = time.monotonic()
+        r_fail = task("collect", "-Name", "r1-dev", extra_env={"OIL_CREW_LOCK_WAIT_MS": "120"})
+        elapsed_collect = time.monotonic() - t0
+        self._release_lock_holder(holder)
+
+        self.assertLess(elapsed_collect, 5.0)
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertIn(f"STATE_LOCK_TIMEOUT {lock_path}", r_fail.stdout)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        report_path = t1_dir / "logs" / "r1-dev.md"
+        self.assertTrue(report_path.exists())
+        self.assertIn("first report body", report_path.read_text(encoding="utf-8"))
+
+        r_status = task("status")
+        self.assertEqual(r_status.returncode, 0, r_status.stdout + r_status.stderr)
+        run_line = next(ln for ln in r_status.stdout.splitlines() if ln.startswith("RUN r1-dev "))
+        self.assertIn("logs\\r1-dev.md=在", run_line)
+        self.assertNotIn("未 collect", run_line)
+        self.assertIn("outcome=-", run_line)
+        self.assertIn("check=-", run_line)
+
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 done", "recovered report body")])
+        r_ok = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("COLLECT_OK", r_ok.stdout)
+        self.assertIn("recovered report body", report_path.read_text(encoding="utf-8"))
+        final_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_state["orca"]["runs"]["r1-dev"]["outcome"], "succeeded")
+        self.assertEqual(final_state["orca"]["runs"]["r1-dev"]["check"], "CHECK_OK")
+
+        tools_lines = (REFERENCES_DIR / "tools.md").read_text(encoding="utf-8").splitlines()
+        sw_line = next(ln for ln in tools_lines if ln.startswith("| `STATE_WRITE_FAILED` |"))
+        for token in (
+            r"logs\<名>.dispatch.json",
+            "runner",
+            "role",
+            "run",
+            "model",
+            "effort",
+            "started",
+            "resumed_from",
+            "old_worktree",
+            "没有别的命令在跑",
+            "collect",
+            "STATE_LOCK_TIMEOUT",
+            "ERROR",
+            "outcome",
+            "-Name",
+            "重跑",
+        ):
+            self.assertIn(token, sw_line)
 
 
 if __name__ == "__main__":
