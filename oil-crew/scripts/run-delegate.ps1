@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$PromptFile,
     [ValidateSet('write', 'read')][string]$Mode = 'write',
     [string]$Session = '',
-    [int]$GuardMinutes = 60,
+    [double]$GuardMinutes = 60,
     [string]$Root = (Get-Location).Path
 )
 $ErrorActionPreference = 'Stop'
@@ -53,39 +53,46 @@ $ws  = (Resolve-Path -LiteralPath $Workspace).Path.TrimEnd('\')
 $prompt = Get-Content -LiteralPath $PromptFile -Raw -Encoding utf8
 
 # oil-delegate 自己的超时比守护多 10 分钟，保证守护先触发
+$delegateTimeoutSec = [int][Math]::Ceiling(($GuardMinutes + 10.0) * 60.0)
 $argv = @('-X', 'utf8', $dlg, '--home', $oh, 'run', '--runner', $Runner, '--mode', $Mode,
-          '--workspace', $ws, '--timeout', [string](($GuardMinutes + 10) * 60), '--json',
+          '--workspace', $ws, '--timeout', [string]$delegateTimeoutSec, '--json',
           '--prompt', $prompt)
 if ($Session) { $argv += @('--session', $Session) }
 
 # 参数逐个交给 .NET 转义，长中文提示词不经过 PowerShell 的拼接
-$psi = [System.Diagnostics.ProcessStartInfo]::new($py)
-foreach ($a in $argv) { $psi.ArgumentList.Add($a) }
-$psi.UseShellExecute = $false
+if (-not ('OilCrew.TrackedProcess' -as [type])) {
+    $tpSource = Join-Path $PSScriptRoot 'TrackedProcess.cs'
+    Add-Type -TypeDefinition (Get-Content -LiteralPath $tpSource -Raw -Encoding utf8)
+}
+
+$pyExe = if ([IO.File]::Exists($py)) { $py } else { (Get-Command -Name $py -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
 $started = Get-Date
-$proc = [System.Diagnostics.Process]::Start($psi)
-"delegate_pid=$($proc.Id)"
-if ($proc.WaitForExit($GuardMinutes * 60 * 1000)) { exit $proc.ExitCode }
+$timeoutMs = [Math]::Max(0, [int][Math]::Round($GuardMinutes * 60.0 * 1000.0))
+$tracked = [OilCrew.TrackedProcess]::Start($pyExe, [string[]]$argv, $null, $false)
+try {
+    "delegate_pid=$($tracked.ProcessId)"
+    if ($tracked.Wait($timeoutMs)) {
+        $exitCode = $tracked.GetExitCode()
+        $tracked.Dispose()
+        exit $exitCode
+    }
 
-# 守护触发。第 1 步：整树结束
-"guard_timeout=${GuardMinutes}min"
-taskkill /PID $proc.Id /T /F | Out-Host
-Start-Sleep -Seconds 3
+    # 守护触发：只结束本次启动的整棵进程树；按路径匹配或其他无关进程仅列为 not_killed，不动
+    "guard_timeout=${GuardMinutes}min"
+    $tracked.KillTree(124)
+    $tracked.Dispose()
+} finally {
+    if ($null -ne $tracked) { $tracked.Dispose() }
+}
 
-# 第 2 步：只结束能确认属于本任务的残留
 $runners = 'codex.exe', 'node.exe', 'agy.exe', 'python.exe'
 function Test-InWs([string]$s) { $s -and $s.IndexOf($ws, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
 Get-CimInstance Win32_Process |
-    Where-Object { $_.ProcessId -ne $PID -and ((Test-InWs $_.ExecutablePath) -or
-                   (($runners -contains $_.Name.ToLower()) -and (Test-InWs $_.CommandLine))) } |
-    ForEach-Object {
-        "killed_leftover pid=$($_.ProcessId) name=$($_.Name)"
-        taskkill /PID $_.ProcessId /T /F | Out-Host
-    }
-
-# 第 3 步：认不出归属的不动，只列出来写进报告
-Start-Sleep -Seconds 2
-Get-CimInstance Win32_Process |
-    Where-Object { ($runners -contains $_.Name.ToLower()) -and $_.CreationDate -ge $started } |
+    Where-Object {
+        $_.ProcessId -ne $PID -and (
+            (Test-InWs $_.ExecutablePath) -or
+            (($runners -contains $_.Name.ToLower()) -and ((Test-InWs $_.CommandLine) -or $_.CreationDate -ge $started))
+        )
+    } |
     ForEach-Object { "not_killed pid=$($_.ProcessId) name=$($_.Name) started=$($_.CreationDate)" }
 exit 124

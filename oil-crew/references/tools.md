@@ -14,7 +14,7 @@
 | `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。最终模型不能为空（缺固定配置且未传 `-Model`，或来源记录模型为空时拒绝），派发记进 `state.json` 的 `orca`，回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
 | `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。结果（`ended`、`seconds`、`outcome`、审查的 `verdict`、`check`）写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回 |
 | `check` | 检查本轮的改动，见下 |
-| `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时，结果写回 `state.json` 的 `tests[<名>]` |
+| `test` | 在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时，超过 `test_timeout_seconds` 则结束本次启动的整棵进程树并报 `TEST_TIMEOUT`，结果写回 `state.json` 的 `tests[<名>]` |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，门禁只查主分支、HEAD 和分支，测试改名照常记下 |
 | `squash` | 校验提交说明格式（多行时第二行须为空行），留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；不自己合并 |
 | `status` | 只读打印卡摘要（base/head/squashed、主分支含未动/已动/已合并、工作树、未提交改动）、派发与测试明细（兼容老文件）及 `status.md`「各轮记录」草稿（含非 `succeeded` 的 `outcome`）；不调 Orca、不写文件 |
@@ -23,6 +23,7 @@
 - `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`、`-ResumeFrom <任务号>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值（固定强度转成小写再比较、记录），最终模型不能为空；`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时 `-Model` 和 `-Effort` 只参与来源比对。`run` 等其他命令传这三个参数会报错。
 - `orca.runs[<名>]` 总会记录 `model` 和 `effort`：`model` 一定有值（更早的旧记录里可能是空串），`effort` 没有固定值也没传时记空串。续接时沿用来源记录里的值，并用 `resumed_from` 记来源卡号。跨卡时用 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。跨卡发出的正文存 `logs\<名>.sent.md`。
 - **输出：** 除 `status` 外，每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
+- **测试超时：** 主控在后台跑 `test` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒），避免外层提前中断；超时后仅结束本次 `test` 启动的整棵进程树，打印 `TEST_TIMEOUT wall=<秒>s（日志 <路径>）` 并退出码 1，`tests[<名>]` 记 `passed=false`、`result="timeout"`。`test` 正常结束时，测试命令留在后台的子孙进程也会被结束。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **状态锁与原子写入：** 写 `state.json` 时先独占打开同目录 `state.json.lock` 再读改写并原子替换（`status` 不加锁）；环境变量 `OIL_CREW_LOCK_WAIT_MS` 可设等锁超时上限（默认 `10000` 毫秒，只用于测试缩短等待）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
@@ -35,6 +36,7 @@
 | `OLD_WORKTREE_CHANGED` | `old_worktree` 记录的旧工作树仍存在，且 `git status --porcelain` 报告有改动。旧目录还在但已无法确认为工作树根目录时只提示 |
 | `STATE_LOCK_TIMEOUT` | 等 `state.json.lock` 超时，`state.json` 保持原样并退出（退出码 2） |
 | `STATE_WRITE_FAILED` | `snapshot` / `squash` 已提交或 `dispatch` 已派出 worker 后写 `state.json` 失败（等锁超时或替换重试用完），不回滚外部操作。恢复：先确认这张卡没有别的命令在跑，再按这一行给出的提交号或 dispatch id 手工补 `state.json` 里对应的字段（`snapshot` 补 `head` 和 `snapshots`，`dispatch` 补 `orca.runs.<名>` 和 `orca.last`，其中除 dispatch id 外的 `runner`、`role`、`run`、`model`、`effort`、`started` 以及续接时的 `resumed_from`、`old_worktree` 从回执 `logs\<名>.dispatch.json` 和当时的派发参数补，`squash` 补 `head` 和 `squashed`）；不要重跑 `snapshot`/`dispatch`/`squash` 原命令，换个名字重派会多派一个 worker。另：`collect` 存好报告后若写状态失败（`STATE_LOCK_TIMEOUT` 或 `ERROR`），`status` 会把它当成已收集，但状态里没有 `outcome` 和检查结果；故障解除后用同一个 `-Name` 重跑 `collect` 即可（`collect` 允许同名重跑，会覆盖报告并补写状态） |
+| `TEST_TIMEOUT` | `test` 超过 `crew.json` 的 `test_timeout_seconds`，仅结束本次启动的整棵进程树，`tests[<名>]` 记 `passed=false`、`result="timeout"`，退出码 1 |
 
 ## 项目配置（`crew.json`）
 
@@ -46,7 +48,8 @@
 | `repo` | 是 | Git 仓库路径（`task.ps1 -Repo` 可覆盖） |
 | `main_branch` | 否 | 主分支名（默认 `master`，如 `main`） |
 | `python` | 是 | Python 解释器路径（供 `run-delegate.ps1`、`parse_run.py` 和命令中的 `{{PYTHON}}` 使用） |
-| `test_command` | 是 | 测试命令（字符串，在工作树目录下通过 pwsh 执行；支持 `{{WT}}`、`{{PYTHON}}`、`{{REPO}}`、`{{ROOT}}`、`{{TASK}}`、`{{BRANCH}}`、`{{MAIN_BRANCH}}`）。按退出码判通过与否；若输出包含 `SUITE <名> ran=... failed=... skipped=... seconds=... OK\|FAILED` 行，则照旧汇总显示各套件耗时 |
+| `test_command` | 是 | 测试命令（字符串，在工作树目录下通过 pwsh 执行；支持 `{{WT}}`、`{{PYTHON}}`、`{{REPO}}`、`{{ROOT}}`、`{{TASK}}`、`{{BRANCH}}`、`{{MAIN_BRANCH}}`）。按退出码判通过与否；若输出包含 `SUITE <名> ran=... failed=... skipped=... seconds=... OK\|FAILED` 行，则照旧汇总显示各套件耗时；`state.json` 的 `tests.<名>` 记 `passed` 和 `result`（`passed`/`failed`/`timeout`） |
+| `test_timeout_seconds` | 否 | 测试超时秒数（正整数，默认 `1200`；填 `0`、负数或非整数报错退出）。主控在后台跑 `test` 时，后台命令的时限要大于 `test_timeout_seconds` |
 | `rules` | 是 | 提示词里「先读哪份规则」的说明，填入模板的 `{{RULES}}`（可引用 `{{WT}}`） |
 | `models` | 否 | 按执行器登记可用的模型 ID，如 `{"agy": ["gemini-4-neon-xhigh"], "codex": ["gpt-6.2-sol"]}` |
 | `test_rules` | 否 | `check` 检查「不许删测试」的规则对象；省略或设为 `null` 时跳过该检查并在结论注明 `[跳过删测试检查：未配置 test_rules]` |
@@ -88,9 +91,8 @@ Orca 不可用时，`task.ps1 run` 经 `run-delegate.ps1` 调 oil-delegate，一
 ### `run-delegate.ps1`：超时守护
 
 oil-delegate 在 Windows 上超时后只杀它的直接子进程，所以外面加了一层守护（默认 60 分钟）。超时后：
-1. 结束整棵进程树；
-2. 再结束能确认属于本任务的残留进程，即路径或命令行里带着工作树路径的进程；
-3. 认不出归属的进程不动，只列出来写进报告。
+1. 只结束本次自己启动的那棵进程树（通过作业对象与核对创建时间，不动无关进程）；
+2. 同工作树路径下按路径匹配到或其他认不出归属的运行中进程不动，只列为 `not_killed` 写进输出（不再输出 `killed_leftover`）。
 
 另外：
 - oil-delegate 自己的超时比守护多 10 分钟，保证守护先触发。

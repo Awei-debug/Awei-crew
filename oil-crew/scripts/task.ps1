@@ -357,6 +357,8 @@ function Format-DraftTestCell([object]$TestEntry) {
     if ($raw -eq '-') {
         $secRaw = Get-DictField $TestEntry 'seconds' ''
         $secPart = if ($secRaw -ne '') { "${secRaw}s" } else { '-' }
+        $resVal = Get-DictField $TestEntry 'result' ''
+        if ($resVal -eq 'timeout') { return "TEST_TIMEOUT，$secPart" }
         if ($TestEntry -is [System.Collections.IDictionary] -and $TestEntry.Contains('passed') -and $null -ne $TestEntry['passed']) {
             $tag = if ([bool]$TestEntry['passed']) { 'TEST_OK' } else { 'TEST_FAILED' }
             return "$tag，$secPart"
@@ -369,6 +371,9 @@ function Format-DraftTestCell([object]$TestEntry) {
     }
     if ($raw -match '^(TEST_OK|TEST_FAILED)\s+exit=(\d+)\s+wall=(\d+s)') {
         return "$($Matches[1]) exit=$($Matches[2])，$($Matches[3])"
+    }
+    if ($raw -match '^TEST_TIMEOUT\s+wall=(\d+s)') {
+        return "TEST_TIMEOUT，$($Matches[1])"
     }
     ($raw.Replace('|', '；') -replace '\r?\n', ' ')
 }
@@ -615,6 +620,21 @@ try {
 
     $rules = if ($crew.ContainsKey('rules') -and $null -ne $crew.rules) { ([string]$crew.rules).Trim() } else { '' }
     $testCommand = $crew.test_command
+    $testTimeoutSeconds = 1200
+    if ($crew.ContainsKey('test_timeout_seconds')) {
+        $rawTimeout = $crew['test_timeout_seconds']
+        $maxTimeoutSec = [int]([int]::MaxValue / 1000)
+        if (
+            $null -eq $rawTimeout -or
+            $rawTimeout -is [bool] -or
+            ($rawTimeout -isnot [int] -and $rawTimeout -isnot [long] -and $rawTimeout -isnot [byte] -and $rawTimeout -isnot [int16]) -or
+            $rawTimeout -le 0 -or
+            $rawTimeout -gt $maxTimeoutSec
+        ) {
+            throw "$crewFile 的 test_timeout_seconds 必须是正整数（不超过 $maxTimeoutSec）"
+        }
+        $testTimeoutSeconds = [int]$rawTimeout
+    }
 
     $defaultSkipPattern = '^\s*(?:@(?:unittest\.skip\w*\b|skip(?:If|Unless)?\s*\()|@?pytest\.mark\.skip\w*\b|pytestmark\s*=\s*(?:[\[\(][^\r\n]*?)?pytest\.mark\.skip\w*\b|(?:(?:def|if|elif|else)\b[^:\r\n]*:\s*)?(?:self\.skipTest|pytest\.skip)\s*\(|(?:it|test|describe)(?:\.concurrent)?\.skip\w*\b|x(?:it|test|describe)(?:\.each)?\s*\()'
     $hasTestRules = $false
@@ -1051,34 +1071,55 @@ try {
         if ($testCommand -isnot [string] -or -not $testCommand.Trim()) {
             throw "$crewFile 的 test_command 必须是非空字符串"
         }
-        Push-Location -LiteralPath $wt
+        if (-not ('OilCrew.TrackedProcess' -as [type])) {
+            $tpSource = Join-Path $PSScriptRoot 'TrackedProcess.cs'
+            Add-Type -TypeDefinition (Get-Content -LiteralPath $tpSource -Raw -Encoding utf8)
+        }
+
+        $expanded = Expand-TestTokens $testCommand $py
+        $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+        $pwshExe = (Get-Process -Id $PID).Path
+        $outerWrapper = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$false`n`$logPath = $(Quote-PsSingle $log)`n& pwsh -NoProfile -EncodedCommand '$enc' *> `$logPath`nexit `$LASTEXITCODE"
+        $outerEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($outerWrapper))
+        $timedOut = $false
+        $code = 1
+        $tracked = [OilCrew.TrackedProcess]::Start($pwshExe, [string[]]@('-NoProfile', '-EncodedCommand', $outerEnc), $wt, $false)
         try {
-            $expanded = Expand-TestTokens $testCommand $py
-            $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
-            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
-            & pwsh -NoProfile -EncodedCommand $enc *> $log
-            $code = $LASTEXITCODE
+            if ($tracked.Wait($testTimeoutSeconds * 1000)) {
+                $code = $tracked.GetExitCode()
+            } else {
+                $timedOut = $true
+                $tracked.KillTree(124)
+                $code = 124
+            }
         } finally {
-            Pop-Location
+            $tracked.Dispose()
         }
         $secs = [int]$sw.Elapsed.TotalSeconds
-        $text = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log -Encoding utf8) } else { @() }
-        # 若测试输出包含 SUITE 汇总行，则沿用既有格式汇总和各套件耗时；通过与否只按退出码判断
-        $suites = @($text | Select-String -Pattern '^SUITE (\S+) ran=(\d+) failed=(\d+) skipped=(\d+) seconds=([\d.]+) (OK|FAILED)$')
-        if ($suites.Count) {
-            $total = 0; $failed = 0; $skipped = 0
-            $per = foreach ($m in $suites) {
-                $g = $m.Matches[0].Groups
-                $total += [int]$g[2].Value; $failed += [int]$g[3].Value; $skipped += [int]$g[4].Value
-                "$($g[1].Value) $($g[2].Value) $($g[5].Value)s" + $(if ($g[6].Value -ne 'OK') { ' FAILED' } else { '' })
-            }
-            $summary = "$($total - $failed)/$total skipped=$skipped wall=${secs}s | $($per -join ' | ')"
-            $line = if ($code -eq 0) { "TEST_OK $summary" } else { "TEST_FAILED $summary（日志 $log）" }
+        if ($timedOut) {
+            $line = "TEST_TIMEOUT wall=${secs}s（日志 $log）"
         } else {
-            $line = if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）" }
+            $text = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log -Encoding utf8) } else { @() }
+            # 若测试输出包含 SUITE 汇总行，则沿用既有格式汇总和各套件耗时；通过与否只按退出码判断
+            $suites = @($text | Select-String -Pattern '^SUITE (\S+) ran=(\d+) failed=(\d+) skipped=(\d+) seconds=([\d.]+) (OK|FAILED)$')
+            if ($suites.Count) {
+                $total = 0; $failed = 0; $skipped = 0
+                $per = foreach ($m in $suites) {
+                    $g = $m.Matches[0].Groups
+                    $total += [int]$g[2].Value; $failed += [int]$g[3].Value; $skipped += [int]$g[4].Value
+                    "$($g[1].Value) $($g[2].Value) $($g[5].Value)s" + $(if ($g[6].Value -ne 'OK') { ' FAILED' } else { '' })
+                }
+                $summary = "$($total - $failed)/$total skipped=$skipped wall=${secs}s | $($per -join ' | ')"
+                $line = if ($code -eq 0) { "TEST_OK $summary" } else { "TEST_FAILED $summary（日志 $log）" }
+            } else {
+                $line = if ($code -eq 0) { "TEST_OK exit=0 wall=${secs}s" } else { "TEST_FAILED exit=$code wall=${secs}s（日志 $log）" }
+            }
         }
+        $resultVal = if ($timedOut) { 'timeout' } elseif ($code -eq 0) { 'passed' } else { 'failed' }
         $testEntry = [ordered]@{
-            passed  = ($code -eq 0)
+            passed  = (-not $timedOut -and $code -eq 0)
+            result  = $resultVal
             summary = $line
             seconds = $secs
             ended   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -1091,7 +1132,7 @@ try {
             $latestState.tests[$Name] = $testEntry
         }
         $line
-        if ($code -ne 0) { exit 1 }
+        if ($timedOut -or $code -ne 0) { exit 1 }
     }
     'snapshot' {
         Need $Name '-Name'

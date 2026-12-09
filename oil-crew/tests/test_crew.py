@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -19,6 +20,7 @@ REFERENCES_DIR = SKILL_DIR / "references"
 TASK_PS1 = SCRIPTS_DIR / "task.ps1"
 INIT_PS1 = SCRIPTS_DIR / "init.ps1"
 RUN_DELEGATE_PS1 = SCRIPTS_DIR / "run-delegate.ps1"
+TRACKED_PROCESS_CS = SCRIPTS_DIR / "TrackedProcess.cs"
 PARSE_RUN_PY = SCRIPTS_DIR / "parse_run.py"
 
 
@@ -3868,6 +3870,385 @@ sys.stdout.flush()
             "重跑",
         ):
             self.assertIn(token, sw_line)
+
+    @staticmethod
+    def _is_win_pid_alive(pid: int) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x00101000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            k32.CloseHandle(h)
+
+    def _spawn_unrelated_ws_python(self, ws: Path, env: dict[str, str]) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(60)", str(ws)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+
+        def _cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for s in (proc.stdout, proc.stderr):
+                if s is not None:
+                    s.close()
+
+        self.addCleanup(_cleanup)
+        ready = proc.stdout.readline().strip()
+        self.assertEqual(ready, "READY")
+        return proc
+
+    def test_test_timeout_kills_process_tree_and_preserves_unrelated_process(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+
+        pids_file = tool_dir / "spawned_pids.json"
+        orphan_ready = tool_dir / "orphan_pid.txt"
+        grandchild_code = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(tool_dir / 'gc_alive.flag')!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(60)"
+        )
+        orphan_child_code = (
+            "import os, pathlib, subprocess, sys, time; "
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"pathlib.Path({str(orphan_ready)!r}).write_text(str(gc.pid), encoding='utf-8'); "
+            "sys.exit(0)"
+        )
+        child_script = t1_dir / "hang_tree.py"
+        _write_lf(
+            child_script,
+            (
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"gc_flag = pathlib.Path({str(tool_dir / 'gc_alive.flag')!r})\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+                f"mid = subprocess.Popen([sys.executable, '-c', {orphan_child_code!r}])\n"
+                "mid.wait(timeout=10)\n"
+                f"orphan_pid_p = pathlib.Path({str(orphan_ready)!r})\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while (not gc_flag.exists() or not orphan_pid_p.exists()) and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                f"pathlib.Path({str(pids_file)!r}).write_text("
+                "json.dumps({'child': os.getpid(), 'grandchild': gc.pid, 'orphan': int(orphan_pid_p.read_text(encoding='utf-8'))}), "
+                "encoding='utf-8')\n"
+                "print('日志输出_中文准备挂起', flush=True)\n"
+                "time.sleep(60)\n"
+            ),
+        )
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_timeout_seconds"] = 3
+        crew["test_command"] = f'& "{sys.executable}" -X utf8 "{child_script}"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        unrelated = self._spawn_unrelated_ws_python(wt, env)
+
+        t0 = time.monotonic()
+        r = task("test", "-Name", "r1")
+        elapsed = time.monotonic() - t0
+
+        self.assertIsNone(unrelated.poll(), "unrelated process mentioning wt must remain alive after test timeout")
+        self.assertLess(elapsed, 15.0, f"test timeout took too long: {elapsed:.2f}s")
+        self.assertNotEqual(r.returncode, 0)
+        log_path = t1_dir / "logs" / "r1.log"
+        self.assertRegex(r.stdout.strip(), rf"^TEST_TIMEOUT wall=\d+s（日志 {re.escape(str(log_path))}）$")
+        self.assertTrue(log_path.exists())
+        self.assertIn("日志输出_中文准备挂起", log_path.read_text(encoding="utf-8"))
+
+        self.assertTrue(pids_file.exists(), "child test script did not record spawned PIDs before timeout")
+        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        for role, pid in pids.items():
+            self.assertFalse(self._is_win_pid_alive(pid), f"{role} process pid={pid} must be terminated on timeout")
+
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        entry = state["tests"]["r1"]
+        self.assertIs(entry["passed"], False)
+        self.assertEqual(entry["result"], "timeout")
+        self.assertEqual(entry["summary"], r.stdout.strip())
+        self.assertIsInstance(entry["seconds"], int)
+        self.assertTrue(entry["ended"])
+
+        # status still reads timeout entries cleanly
+        r_status = task("status")
+        self.assertEqual(r_status.returncode, 0, r_status.stdout + r_status.stderr)
+        self.assertIn("TEST r1 passed=false", r_status.stdout)
+        self.assertIn("TEST_TIMEOUT", r_status.stdout)
+
+    def test_run_delegate_timeout_kills_tree_and_marks_unrelated_not_killed(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        tool_dir = base / "crew"
+        ws = tool_dir / "wt" / "T15"
+        prompt = tool_dir / "tasks" / "T15" / "prompts" / "r1-dev.md"
+        ws.mkdir(parents=True)
+        _write_lf(prompt, "timeout delegate prompt")
+
+        pids_file = base / "dlg_pids.json"
+        dlg_py = home / ".claude" / "skills" / "oil-delegate" / "scripts" / "delegate.py"
+        _write_lf(
+            dlg_py,
+            (
+                "import json, os, pathlib, subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"pathlib.Path({str(pids_file)!r}).write_text(json.dumps({{'child': os.getpid(), 'grandchild': gc.pid}}), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            ),
+        )
+        _write_lf(
+            tool_dir / "crew.json",
+            json.dumps({"schema_version": 1, "repo": str(base), "python": sys.executable, "test_command": "echo ok"}),
+        )
+
+        env = _clean_env(home)
+        unrelated = self._spawn_unrelated_ws_python(ws, env)
+
+        t0 = time.monotonic()
+        res = _run_pwsh(
+            RUN_DELEGATE_PS1,
+            ["-Runner", "agy", "-Workspace", str(ws), "-PromptFile", str(prompt), "-GuardMinutes", "0.02", "-Root", str(tool_dir)],
+            base,
+            env,
+        )
+        elapsed = time.monotonic() - t0
+
+        self.assertIsNone(unrelated.poll(), "unrelated process in same ws must stay alive on guard timeout")
+        self.assertLess(elapsed, 15.0)
+        self.assertEqual(res.returncode, 124, res.stdout + res.stderr)
+        self.assertIn("delegate_pid=", res.stdout)
+        self.assertIn("guard_timeout=", res.stdout)
+        self.assertNotIn("killed_leftover", res.stdout)
+        self.assertRegex(res.stdout, rf"(?m)^not_killed pid={unrelated.pid} name=")
+
+        self.assertTrue(pids_file.exists())
+        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        for role, pid in pids.items():
+            self.assertFalse(self._is_win_pid_alive(pid), f"delegate {role} pid={pid} must be terminated on timeout")
+
+    def test_timeout_config_validation_init_default_and_tools_doc(self):
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        tool_dir = base / "crew"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+
+        init_res = _run_pwsh(INIT_PS1, ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable], base, env)
+        self.assertEqual(init_res.returncode, 0, init_res.stdout + init_res.stderr)
+        crew_file = tool_dir / "crew.json"
+        crew_data = json.loads(crew_file.read_text(encoding="utf-8"))
+        self.assertEqual(crew_data.get("test_timeout_seconds"), 1200)
+
+        self.assertEqual(_run_pwsh(TASK_PS1, ["start", "-Task", "T01", "-Root", str(tool_dir)], base, env).returncode, 0)
+
+        # Invalid test_timeout_seconds values must error and name the field
+        for bad_val in (0, -5, "10", "abc", 1.5, True, None):
+            bad_cfg = dict(crew_data, test_timeout_seconds=bad_val)
+            _write_lf(crew_file, json.dumps(bad_cfg))
+            r_bad = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "badcfg", "-Root", str(tool_dir)], base, env)
+            self.assertEqual(r_bad.returncode, 2, f"expected exit 2 for {bad_val!r}: {r_bad.stdout}")
+            self.assertIn("test_timeout_seconds", r_bad.stdout)
+
+        # Omitted test_timeout_seconds remains valid (backwards-compatible default 1200)
+        omitted_cfg = dict(crew_data)
+        omitted_cfg.pop("test_timeout_seconds", None)
+        omitted_cfg["test_command"] = f'& "{sys.executable}" -c "print(\'ok\')"'
+        _write_lf(crew_file, json.dumps(omitted_cfg))
+        r_omit = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "omitok", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r_omit.returncode, 0, r_omit.stdout + r_omit.stderr)
+
+        tools_text = (REFERENCES_DIR / "tools.md").read_text(encoding="utf-8")
+        self.assertIn("test_timeout_seconds", tools_text)
+        self.assertIn("TEST_TIMEOUT", tools_text)
+        self.assertIn("not_killed", tools_text)
+        self.assertIn("killed_leftover", tools_text)
+        self.assertIn("大于", tools_text)
+        self.assertIn("result", tools_text)
+        self.assertIn("`test` 正常结束时，测试命令留在后台的子孙进程也会被结束", tools_text)
+
+    def test_test_chinese_output_and_result_field(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+
+        crew["test_command"] = (
+            "Write-Output '中文输出行'; "
+            f'& "{sys.executable}" -X utf8 -c "print(\'测试中文SUITE\'); print(\'SUITE core ran=2 failed=0 skipped=0 seconds=0.3 OK\')"'
+        )
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        r_ok = task("test", "-Name", "cn_ok")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("TEST_OK 2/2 skipped=0", r_ok.stdout)
+        log_ok = t1_dir / "logs" / "cn_ok.log"
+        raw_ok = log_ok.read_bytes()
+        self.assertFalse(raw_ok.startswith(b"\xef\xbb\xbf"))
+        text_ok = raw_ok.decode("utf-8")
+        self.assertIn("中文输出行", text_ok)
+        self.assertIn("测试中文SUITE", text_ok)
+
+        crew["test_command"] = f'& "{sys.executable}" -X utf8 -c "import sys; print(\'失败日志中文\'); sys.exit(1)"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        r_fail = task("test", "-Name", "cn_fail")
+        self.assertEqual(r_fail.returncode, 1, r_fail.stdout + r_fail.stderr)
+        self.assertIn("失败日志中文", (t1_dir / "logs" / "cn_fail.log").read_text(encoding="utf-8"))
+
+        tests_state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))["tests"]
+        self.assertIs(tests_state["cn_ok"]["passed"], True)
+        self.assertEqual(tests_state["cn_ok"]["result"], "passed")
+        self.assertIs(tests_state["cn_fail"]["passed"], False)
+        self.assertEqual(tests_state["cn_fail"]["result"], "failed")
+
+    def test_test_log_bytes_match_direct_pwsh_redirection(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+
+        for name_tag, py_exit in (("cmp_ok", 0), ("cmp_fail", 1)):
+            test_cmd = (
+                "Write-Output 'pwsh标准输出中文'\n"
+                f'& "{{{{PYTHON}}}}" -c "import sys; print(\'python标准输出中文\'); sys.stderr.write(\'标准错误无换行中文\'); sys.stderr.flush(); sys.exit({py_exit})"'
+            )
+            crew["test_command"] = test_cmd
+            _write_lf(crew_file, json.dumps(crew, indent=2, ensure_ascii=False))
+
+            expanded = test_cmd.replace("{{PYTHON}}", sys.executable)
+            wrapper = (
+                "$ErrorActionPreference = 'Continue'; $PSNativeCommandUseErrorActionPreference = $false; $LASTEXITCODE = 0\n"
+                f"{expanded}\n"
+                "$ok = $?; if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $ok) { exit 1 }; exit 0"
+            )
+            enc = base64.b64encode(wrapper.encode("utf-16-le")).decode("ascii")
+            ref_log = tool_dir / f"ref_{name_tag}.log"
+            ref_cmd = f"& pwsh -NoProfile -EncodedCommand '{enc}' *> '{ref_log}'; exit $LASTEXITCODE"
+            r_ref = _run(["pwsh", "-NoProfile", "-Command", ref_cmd], cwd=wt, env=env)
+            self.assertEqual(r_ref.returncode, py_exit, r_ref.stdout + r_ref.stderr)
+
+            r_task = task("test", "-Name", name_tag)
+            expected_rc = 0 if py_exit == 0 else 1
+            self.assertEqual(r_task.returncode, expected_rc, r_task.stdout + r_task.stderr)
+            task_log = t1_dir / "logs" / f"{name_tag}.log"
+            self.assertTrue(task_log.is_file())
+            self.assertEqual(
+                task_log.read_bytes(),
+                ref_log.read_bytes(),
+                f"log bytes differ for {name_tag}: task={task_log.read_bytes()!r} vs ref={ref_log.read_bytes()!r}",
+            )
+
+    def test_test_timeout_does_not_read_log_file(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        t1_dir = tool_dir / "tasks" / "T01"
+        log_path = t1_dir / "logs" / "locked_log.log"
+
+        def _restore_log_acl() -> None:
+            if log_path.exists():
+                restore_ps = (
+                    f"$p = '{str(log_path).replace(chr(39), chr(39) * 2)}'; "
+                    "$acl = Get-Acl -LiteralPath $p; "
+                    "foreach ($r in @($acl.GetAccessRules($true, $false, [System.Security.Principal.NTAccount]))) { "
+                    "if ($r.AccessControlType -eq 'Deny') { $null = $acl.RemoveAccessRule($r) } }; "
+                    "Set-Acl -LiteralPath $p -AclObject $acl"
+                )
+                _run(["pwsh", "-NoProfile", "-Command", restore_ps], cwd=tool_dir, env=env)
+
+        self.addCleanup(_restore_log_acl)
+
+        lock_script = t1_dir / "deny_log_read.ps1"
+        _write_lf(
+            lock_script,
+            (
+                f"$p = '{str(log_path).replace(chr(39), chr(39) * 2)}'\n"
+                "Write-Output 'started_before_acl'\n"
+                "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n"
+                "$acl = Get-Acl -LiteralPath $p\n"
+                "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new("
+                "$user, [System.Security.AccessControl.FileSystemRights]::ReadData, [System.Security.AccessControl.AccessControlType]::Deny)\n"
+                "$acl.AddAccessRule($rule)\n"
+                "Set-Acl -LiteralPath $p -AclObject $acl\n"
+                "Start-Sleep -Seconds 60\n"
+            ),
+        )
+
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_timeout_seconds"] = 2
+        crew["test_command"] = f'& "{lock_script}"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        r = task("test", "-Name", "locked_log")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("TEST_TIMEOUT", r.stdout)
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIs(state["tests"]["locked_log"]["passed"], False)
+        self.assertEqual(state["tests"]["locked_log"]["result"], "timeout")
+
+    def test_tracked_process_shared_cs_and_same_session_load(self):
+        self.assertTrue(TRACKED_PROCESS_CS.is_file(), f"missing {TRACKED_PROCESS_CS}")
+        cs_src = TRACKED_PROCESS_CS.read_text(encoding="utf-8")
+        self.assertIn("class TrackedProcess", cs_src)
+        self.assertNotIn("CreateFileW", cs_src)
+        self.assertNotIn("STARTF_USESTDHANDLES", cs_src)
+
+        task_src = TASK_PS1.read_text(encoding="utf-8")
+        dlg_src = RUN_DELEGATE_PS1.read_text(encoding="utf-8")
+        self.assertNotIn("class TrackedProcess", task_src)
+        self.assertNotIn("class TrackedProcess", dlg_src)
+        self.assertIn("TrackedProcess.cs", task_src)
+        self.assertIn("TrackedProcess.cs", dlg_src)
+
+        base = self.make_temp_dir()
+        home = base / "home"
+        repo = base / "repo"
+        tool_dir = base / "crew"
+        env = _clean_env(home)
+        self.init_git_repo(repo, env=env)
+        self.assertEqual(_run_pwsh(INIT_PS1, ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable], base, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["start", "-Task", "T01", "-Root", str(tool_dir)], base, env).returncode, 0)
+
+        dlg_py = home / ".claude" / "skills" / "oil-delegate" / "scripts" / "delegate.py"
+        _write_lf(dlg_py, "import json\nprint(json.dumps({'status': 'completed', 'session_id': 's1'}))\n")
+        prompt = tool_dir / "tasks" / "T01" / "prompts" / "r1-dev.md"
+        _write_lf(prompt, "hi")
+        ws = tool_dir / "wt" / "T01"
+
+        same_session = (
+            f"& '{RUN_DELEGATE_PS1}' -Runner agy -Workspace '{ws}' -PromptFile '{prompt}' -Root '{tool_dir}'\n"
+            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            f"& '{TASK_PS1}' test -Task T01 -Name sameproc -Root '{tool_dir}'\n"
+            "exit $LASTEXITCODE"
+        )
+        r = _run(["pwsh", "-NoProfile", "-Command", same_session], cwd=tool_dir, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("TEST_OK", r.stdout)
 
 
 if __name__ == "__main__":

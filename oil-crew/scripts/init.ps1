@@ -151,13 +151,14 @@ try {
     }
 
     $crewObj = [ordered]@{
-        schema_version = 1
-        repo           = $Repo
-        main_branch    = $MainBranch
-        python         = $pyForConfig
-        test_command   = $TestCommand
-        rules          = $Rules
-        test_rules     = $testRulesObj
+        schema_version       = 1
+        repo                 = $Repo
+        main_branch          = $MainBranch
+        python               = $pyForConfig
+        test_command         = $TestCommand
+        test_timeout_seconds = 1200
+        rules                = $Rules
+        test_rules           = $testRulesObj
     }
 
     $delegateCfgObj = [ordered]@{
