@@ -548,8 +548,11 @@ class CrewTests(unittest.TestCase):
         pr1_text = (task_dir / "prompts" / "r1-review.md").read_text(encoding="utf-8")
         self.assertNotIn("result.json", pr1_text)
         self.assertNotIn("Herdr", pr1_text)
-        self.assertNotIn("hc", pr1_text.lower())
-        self.assertNotIn("master", pr1_text.lower())
+        # 临时目录名带随机后缀，可能碰巧含 hc；先去掉临时目录本身再查
+        base_lower = str(base).lower()
+        scan = pr1_text.lower().replace(base_lower, "").replace(base_lower.replace("\\", "/"), "")
+        self.assertNotIn("hc", scan)
+        self.assertNotIn("master", scan)
 
         env_cdx1 = dict(env, FAKE_DELEGATE_ACTION="codex_r1")
         r_rr1 = _run_pwsh(
