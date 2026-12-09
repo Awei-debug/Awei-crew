@@ -67,7 +67,7 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 ## 卡流程外的 worker
 
 技术分析、方案挑刺、架构审查、设计原型这类不经 `task.ps1` 的 worker：
-- 直接 `worker-start`，不写 `state.json`；提示词和报告都存进对应的任务或里程碑目录。
+- 直接 `worker-start`，不写 `state.json`；提示词和报告都存进对应的任务或里程碑目录。agy 的推理强度写在模型 ID 里（如 `--model gemini-4-neon-xhigh`），不另传 `--effort`，传了会被拒。
 - **取报告：** agy 的完整报告就是 `worker_done` 的正文，用 `ORCA orchestration inbox --run <run> --full --json` 读，按 `sequence` 取这个 dispatch 的最后一条 `worker_done`（run 号在 `worker-start` 的回执里）；codex 的 `worker_done` 只是摘要，完整报告在 transcript 里，取法照 `collect`。存好后 `worker-release`。
 - 跑完看一眼 `git status`，确认仓库没被改。
 
