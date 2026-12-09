@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -213,7 +214,11 @@ switch ($all[1]) {
 """
 
 
-def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]], outcome: str = "succeeded") -> None:
+def _now_ms(offset_ms: int = 0) -> int:
+    return int(time.time() * 1000) + offset_ms
+
+
+def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]], outcome: str | None = "succeeded") -> None:
     # (type, dispatchId, subject, body)；--full 视图里 payload 是 JSON 字符串
     rows = [
         {
@@ -222,7 +227,11 @@ def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]], outc
             "body": body,
             "sequence": i + 1,
             "created_at": "2099-01-01T00:00:00Z",
-            "payload": json.dumps({"dispatchId": d, "outcome": outcome} if t == "worker_done" else {"dispatchId": d}),
+            "payload": json.dumps(
+                {"dispatchId": d, **({"outcome": outcome} if outcome is not None else {})}
+                if t == "worker_done"
+                else {"dispatchId": d}
+            ),
         }
         for i, (t, d, subj, body) in enumerate(messages)
     ]
@@ -530,14 +539,14 @@ class CrewTests(unittest.TestCase):
         self.assertIn("RUN_OK agy", r_run1.stdout)
         self.assertIn("CHECK_OK r1-dev", r_run1.stdout)
 
-        # 4. test r1 + snapshot r1
-        r_t1 = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "r1", "-Root", str(tool_dir)], base, env)
-        self.assertEqual(r_t1.returncode, 0, r_t1.stdout + r_t1.stderr)
-        self.assertIn("TEST_OK", r_t1.stdout)
-
+        # 4. snapshot r1 + test r1
         r_s1 = _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T01", "-Name", "r1", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_s1.returncode, 0, r_s1.stdout + r_s1.stderr)
         self.assertIn("SNAPSHOT r1", r_s1.stdout)
+
+        r_t1 = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "r1", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r_t1.returncode, 0, r_t1.stdout + r_t1.stderr)
+        self.assertIn("TEST_OK", r_t1.stdout)
 
         # 5. review (codex)
         r_pr1 = _run_pwsh(
@@ -602,10 +611,10 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_run2.returncode, 0, r_run2.stdout + r_run2.stderr)
         self.assertIn("RUN_OK agy", r_run2.stdout)
 
-        r_t2 = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "r2", "-Root", str(tool_dir)], base, env)
-        self.assertEqual(r_t2.returncode, 0, r_t2.stdout + r_t2.stderr)
         r_s2 = _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T01", "-Name", "r2", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_s2.returncode, 0, r_s2.stdout + r_s2.stderr)
+        r_t2 = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "r2", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r_t2.returncode, 0, r_t2.stdout + r_t2.stderr)
 
         # 7. rereview with -Resume and verify PREV equals r1 snapshot sha
         state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
@@ -645,7 +654,7 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_rr2.returncode, 0, r_rr2.stdout + r_rr2.stderr)
         self.assertIn("review=PASS", r_rr2.stdout)
 
-        # 8. coordinator check / snapshot -Force / squash
+        # 8. coordinator check / snapshot -Force / test + rereview on final tree / squash
         _write_lf(wt / "AGENTS.md", "# Project Rules\n\nUpdated docs.\n")
         r_chk_fail = _run_pwsh(TASK_PS1, ["check", "-Task", "T01", "-Name", "doc-scope", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_chk_fail.returncode, 1)
@@ -654,11 +663,30 @@ class CrewTests(unittest.TestCase):
         r_sf = _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T01", "-Name", "agents-md", "-Force", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_sf.returncode, 0, r_sf.stdout + r_sf.stderr)
 
+        r_t3 = _run_pwsh(TASK_PS1, ["test", "-Task", "T01", "-Name", "r3", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(r_t3.returncode, 0, r_t3.stdout + r_t3.stderr)
+        r_pr3 = _run_pwsh(
+            TASK_PS1,
+            ["prompt", "-Task", "T01", "-Template", "rereview", "-Name", "r3-rereview", "-Round", "3", "-Ids", "AGENTS", "-Extra", "已核实", "-Root", str(tool_dir)],
+            base,
+            env,
+        )
+        self.assertEqual(r_pr3.returncode, 0, r_pr3.stdout + r_pr3.stderr)
+        r_rr3 = _run_pwsh(
+            TASK_PS1,
+            ["run", "-Task", "T01", "-Runner", "codex", "-Name", "r3-rereview", "-Resume", "-Root", str(tool_dir), "-Delegate", str(fake_delegate)],
+            base,
+            env_cdx2,
+        )
+        self.assertEqual(r_rr3.returncode, 0, r_rr3.stdout + r_rr3.stderr)
+        self.assertIn("review=PASS", r_rr3.stdout)
+
         msg_file = task_dir / "squash-msg.txt"
         _write_lf(msg_file, "T01: complete workflow\n")
         pre_tree = _git(wt, ["rev-parse", "HEAD^{tree}"], env)
         r_sq = _run_pwsh(TASK_PS1, ["squash", "-Task", "T01", "-MessageFile", str(msg_file), "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_sq.returncode, 0, r_sq.stdout + r_sq.stderr)
+        self.assertIn("GATE_OK r3-rereview PASS", r_sq.stdout)
         self.assertIn("SQUASHED", r_sq.stdout)
         self.assertIn("backup=agent/T01-wip", r_sq.stdout)
 
@@ -728,12 +756,13 @@ class CrewTests(unittest.TestCase):
         r = task("dispatch", "-Runner", "codex", "-Name", "r1-review")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--agent codex", calls()[-1])
+        t_rev = _now_ms(10)
         transcript = {
             "ok": True,
             "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": 3, "blocks": [{"type": "text", "text": "**F1 · P1** 问题\n\nNEEDS_CHANGES"}]},
-                {"role": "user", "timestamp": 1, "blocks": [{"type": "text", "text": "审查"}]},
-                {"role": "assistant", "timestamp": 2, "blocks": [{"type": "tool_use"}, {"type": "text", "text": "先看 diff"}]},
+                {"role": "assistant", "timestamp": t_rev + 30, "blocks": [{"type": "text", "text": "**F1 · P1** 问题\n\nNEEDS_CHANGES"}]},
+                {"role": "user", "timestamp": t_rev + 10, "blocks": [{"type": "text", "text": "审查"}]},
+                {"role": "assistant", "timestamp": t_rev + 20, "blocks": [{"type": "tool_use"}, {"type": "text", "text": "先看 diff"}]},
             ]}},
         }
         _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
@@ -803,8 +832,9 @@ class CrewTests(unittest.TestCase):
         state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["orca"]["runs"]["r1-dev"]["role"], "dev")
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 1\n")
+        t_dev = _now_ms(10)
         transcript = {"ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-            {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "改了 src/app.py，快测通过"}]},
+            {"role": "assistant", "timestamp": t_dev + 10, "blocks": [{"type": "text", "text": "改了 src/app.py，快测通过"}]},
         ]}}}
         _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
         _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 done", "摘要")])
@@ -819,7 +849,7 @@ class CrewTests(unittest.TestCase):
         # 续接的会话：完整报告在 worker_done 正文，transcript 最后只有一句还没写完的短话，取长的
         long_body = "- 改了 src/app.py\n- 快测 3 项通过\n- 没照搬的地方：无"
         transcript["result"]["transcript"]["messages"].append(
-            {"role": "assistant", "timestamp": 2, "blocks": [{"type": "text", "text": "T01"}]})
+            {"role": "assistant", "timestamp": t_dev + 20, "blocks": [{"type": "text", "text": "T01"}]})
         _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
         _write_inbox(orca_dir, [("worker_done", "ctx_codex", "T01 done", long_body)])
         r = task("collect", "-Name", "r1-dev")
@@ -856,9 +886,12 @@ class CrewTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         prompt = tool_dir / "prompt.md"
         _write_lf(prompt, "开发提示词\n")
-        for runner in ("codex", "agy"):
-            r = task("dispatch", "-Name", runner, "-Runner", runner, "-PromptFile", str(prompt))
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r_rev_p = task("prompt", "-Template", "review", "-Name", "codex", task_id="T01")
+        self.assertEqual(r_rev_p.returncode, 0, r_rev_p.stdout + r_rev_p.stderr)
+        r = task("dispatch", "-Name", "codex", "-Runner", "codex")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = task("dispatch", "-Name", "agy", "-Runner", "agy", "-PromptFile", str(prompt))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
         source_state = tool_dir / "tasks" / "T01" / "state.json"
         target_state = tool_dir / "tasks" / "T02" / "state.json"
@@ -1073,7 +1106,8 @@ class CrewTests(unittest.TestCase):
         record = json.loads(state_path.read_bytes())["orca"]["runs"]["resumed"]
         self.assertEqual((record["model"], record["effort"]), ("gemini-4-neon-xhigh", "high"))
 
-        r = task("dispatch", "-Runner", "codex", "-Name", "pinned", "-Model", "gpt-6.2-sol", "-PromptFile", str(prompt))
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "pinned").returncode, 0)
+        r = task("dispatch", "-Runner", "codex", "-Name", "pinned", "-Model", "gpt-6.2-sol")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--model gpt-6.2-sol --effort xhigh", calls.read_text(encoding="utf-8").splitlines()[-1])
 
@@ -1094,7 +1128,7 @@ class CrewTests(unittest.TestCase):
         cfg = json.loads(cfg_path.read_bytes())
         cfg["runner_models"]["codex"] = "gpt-test"
         _write_lf(cfg_path, json.dumps(cfg))
-        r = task("dispatch", "-Runner", "codex", "-Name", "pinned-resume", "-Resume", "-Model", "gpt-6.2-sol", "-PromptFile", str(prompt))
+        r = task("dispatch", "-Runner", "codex", "-Name", "pinned-resume", "-Resume", "-Model", "gpt-6.2-sol", "-PromptFile", str(tool_dir / "tasks" / "T01" / "prompts" / "pinned.md"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("send --to dispatch:ctx_codex", calls.read_text(encoding="utf-8").splitlines()[-1])
         record = json.loads(state_path.read_bytes())["orca"]["runs"]["pinned-resume"]
@@ -1187,6 +1221,20 @@ class CrewTests(unittest.TestCase):
         r_snap = _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T02", "-Name", "s1", "-Repo", str(repo)], tool_dir, env)
         self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
 
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+        _write_lf(
+            tool_dir / "oil-delegate" / "config.json",
+            json.dumps({
+                "runner_models": {"antigravity": "gemini-4-hydrogen-xhigh", "codex": "gpt-6.2-sol"},
+                "runner_efforts": {"codex": "xhigh"},
+            }),
+        )
+        self.assertEqual(_run_pwsh(TASK_PS1, ["test", "-Task", "T02", "-Name", "s1", "-Repo", str(repo)], tool_dir, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["prompt", "-Task", "T02", "-Template", "review", "-Name", "s1-review", "-Repo", str(repo)], tool_dir, env).returncode, 0)
+        r_run = _run_pwsh(TASK_PS1, ["run", "-Task", "T02", "-Runner", "codex", "-Name", "s1-review", "-Repo", str(repo), "-Delegate", str(fake_delegate)], tool_dir, env)
+        self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
+
         msg = tool_dir / "msg.txt"
         _write_lf(msg, "T02 on main\n")
         r_sq = _run_pwsh(TASK_PS1, ["squash", "-Task", "T02", "-MessageFile", str(msg), "-Repo", str(repo)], tool_dir, env)
@@ -1203,6 +1251,8 @@ class CrewTests(unittest.TestCase):
         hint_prefix = "提示（"
         env = _clean_env(home)
         self.init_git_repo(repo, branch=main_branch, env=env)
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
 
         _run_pwsh(
             INIT_PS1,
@@ -1221,6 +1271,9 @@ class CrewTests(unittest.TestCase):
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 99\n")
         r_snap = _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T08", "-Name", "s1", "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["test", "-Task", "T08", "-Name", "s1", "-Root", str(tool_dir)], base, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["prompt", "-Task", "T08", "-Template", "review", "-Name", "s1-review", "-Root", str(tool_dir)], base, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["run", "-Task", "T08", "-Runner", "codex", "-Name", "s1-review", "-Root", str(tool_dir), "-Delegate", str(fake_delegate)], base, env).returncode, 0)
 
         msg = tool_dir / "msg.txt"
         _write_lf(msg, "T08 on main with spaces, dollar, apostrophe\n")
@@ -1251,6 +1304,9 @@ class CrewTests(unittest.TestCase):
         _write_lf(card2, card2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
         _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 100\n")
         _run_pwsh(TASK_PS1, ["snapshot", "-Task", "T09", "-Name", "s1", "-Root", str(tool_dir)], base, env)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["test", "-Task", "T09", "-Name", "s1", "-Root", str(tool_dir)], base, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["prompt", "-Task", "T09", "-Template", "review", "-Name", "s1-review", "-Root", str(tool_dir)], base, env).returncode, 0)
+        self.assertEqual(_run_pwsh(TASK_PS1, ["run", "-Task", "T09", "-Runner", "codex", "-Name", "s1-review", "-Root", str(tool_dir), "-Delegate", str(fake_delegate)], base, env).returncode, 0)
         r_sq2 = _run_pwsh(TASK_PS1, ["squash", "-Task", "T09", "-MessageFile", str(msg), "-Root", str(tool_dir)], base, env)
         self.assertEqual(r_sq2.returncode, 0, r_sq2.stdout + r_sq2.stderr)
         lines2 = r_sq2.stdout.splitlines()
@@ -1306,9 +1362,12 @@ class CrewTests(unittest.TestCase):
 
         # 2c. .ps1 test script: normal return -> PASS; exit 1 -> FAIL; throw -> FAIL
         wt3 = tool_dir / "wt" / "T03"
+        card3 = tool_dir / "tasks" / "T03" / "card.md"
+        _write_lf(card3, card3.read_text(encoding="utf-8").replace("```allow\n```", "```allow\n*.ps1\n```"))
         _write_lf(wt3 / "run_ok.ps1", "Write-Output 'ps1_passed'\n")
         _write_lf(wt3 / "run_exit1.ps1", "Write-Output 'ps1_exit1'\nexit 1\n")
         _write_lf(wt3 / "run_throw.ps1", "Write-Output 'ps1_throw'\nthrow 'ps1_boom'\n")
+        self.assertEqual(_run_pwsh(TASK_PS1, ["snapshot", "-Task", "T03", "-Name", "ps1scripts", "-Root", str(tool_dir)], base, env).returncode, 0)
 
         set_test_cmd('& ".\\run_ok.ps1"')
         r_ps1_ok = _run_pwsh(TASK_PS1, ["test", "-Task", "T03", "-Name", "ps1ok", "-Root", str(tool_dir)], base, env)
@@ -2025,6 +2084,9 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(run_dev["check"], "CHECK_OK")
         self.assertNotIn("verdict", run_dev)
 
+        # Snapshot before running tests on clean last snapshot
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
         # Failing and passing tests write state["tests"][name]
         crew_file = tool_dir / "crew.json"
         crew = json.loads(crew_file.read_text(encoding="utf-8"))
@@ -2048,8 +2110,7 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(t_pass["summary"], r_pass.stdout.strip())
         self.assertTrue(t_pass["ended"])
 
-        # Snapshot + review collect writes verdict too
-        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        # Review collect writes verdict too
         self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
         state = json.loads((task_dir / "state.json").read_text(encoding="utf-8"))
@@ -2058,7 +2119,7 @@ class CrewTests(unittest.TestCase):
         transcript = {
             "ok": True,
             "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "**F1** bug\n\nNEEDS_CHANGES"}]}
+                {"role": "assistant", "timestamp": "2099-01-01T01:01:00Z", "blocks": [{"type": "text", "text": "**F1** bug\n\nNEEDS_CHANGES"}]}
             ]}},
         }
         _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
@@ -2124,13 +2185,13 @@ class CrewTests(unittest.TestCase):
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 42\n")
         _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "done", "ok")])
         self.assertEqual(task("collect", "-Name", "r1-dev").returncode, 0)
-        self.assertEqual(task("test", "-Name", "r1").returncode, 0)
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1").returncode, 0)
 
         self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
         transcript = {"ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-            {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "**F1** issue\n\nNEEDS_CHANGES"}]}
+            {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** issue\n\nNEEDS_CHANGES"}]}
         ]}}}
         _write_lf(orca_dir / "transcript.json", json.dumps(transcript, ensure_ascii=False))
         _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "summary")])
@@ -2236,6 +2297,15 @@ class CrewTests(unittest.TestCase):
 
         # After master moves, squash completes, and worktree is removed
         self.assertEqual(task("snapshot", "-Name", "r2").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r2").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r2-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-review").returncode, 0)
+        pass_tr = {"ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+            {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+        ]}}}
+        _write_lf(orca_dir / "transcript.json", json.dumps(pass_tr, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev2", "ok")])
+        self.assertEqual(task("collect", "-Name", "r2-review").returncode, 0)
         msg_file = task_dir / "squash.txt"
         _write_lf(msg_file, "squash T01\n")
         self.assertEqual(task("squash", "-MessageFile", str(msg_file)).returncode, 0)
@@ -2737,17 +2807,19 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-dev"]["outcome"], "failed")
 
         # 3. Codex review: 2-page transcript via --cursor takes the final assistant report on page 2
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(prompt), task_id="T01").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T01").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", task_id="T01").returncode, 0)
+        t_page = _now_ms(10)
         page1 = {
             "ok": True,
             "result": {"transcript": {"nextCursor": "p2", "messages": [
-                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "第一页早期过程输出"}]},
+                {"role": "assistant", "timestamp": t_page + 10, "blocks": [{"type": "text", "text": "第一页早期过程输出"}]},
             ]}},
         }
         page2 = {
             "ok": True,
             "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": 2, "blocks": [{"type": "text", "text": "第二页最终审查报告\n\nPASS"}]},
+                {"role": "assistant", "timestamp": t_page + 20, "blocks": [{"type": "text", "text": "第二页最终审查报告\n\nPASS"}]},
             ]}},
         }
         _write_lf(orca_dir / "transcript.json", json.dumps(page1, ensure_ascii=False))
@@ -2768,7 +2840,7 @@ class CrewTests(unittest.TestCase):
         no_verdict = {
             "ok": True,
             "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": "已核对 diff。\nPASS\n不过最后一行只是普通说明，并非结论。"}]},
+                {"role": "assistant", "timestamp": t_page + 30, "blocks": [{"type": "text", "text": "已核对 diff。\nPASS\n不过最后一行只是普通说明，并非结论。"}]},
             ]}},
         }
         _write_lf(orca_dir / "transcript.json", json.dumps(no_verdict, ensure_ascii=False))
@@ -2804,7 +2876,7 @@ class CrewTests(unittest.TestCase):
         _write_lf(orca_dir / "transcript.json", json.dumps({
             "ok": True,
             "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": 1, "blocks": [{"type": "text", "text": codex_report}]},
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": codex_report}]},
             ]}},
         }, ensure_ascii=False))
         _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "T03 done", f"{new_wt}\n摘要")])
@@ -3153,13 +3225,14 @@ class CrewTests(unittest.TestCase):
         cfg = json.loads(cfg_bytes)
         cfg["runner_efforts"]["codex"] = "XHIGH"
         _write_lf(cfg_path, json.dumps(cfg, indent=2))
-        r_rev = task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(prompt))
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        r_rev = task("dispatch", "-Runner", "codex", "-Name", "r1-review")
         self.assertEqual(r_rev.returncode, 0, r_rev.stdout + r_rev.stderr)
         self.assertIn("--effort xhigh", calls_path.read_text(encoding="utf-8").splitlines()[-1])
         run_rec = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
         self.assertEqual(run_rec["effort"], "xhigh")
 
-        r_rerev = task("dispatch", "-Runner", "codex", "-Name", "r2-rereview", "-Resume", "-PromptFile", str(prompt))
+        r_rerev = task("dispatch", "-Runner", "codex", "-Name", "r2-rereview", "-Resume", "-PromptFile", str(t1_dir / "prompts" / "r1-review.md"))
         self.assertEqual(r_rerev.returncode, 0, r_rerev.stdout + r_rerev.stderr)
         rerev_rec = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r2-rereview"]
         self.assertEqual(rerev_rec["effort"], "xhigh")
@@ -3204,6 +3277,16 @@ class CrewTests(unittest.TestCase):
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 123\n")
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        _write_lf(tool_dir.parent / "orca" / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(tool_dir.parent / "orca", [("worker_done", "ctx_codex", "rev", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
         msg_file = t1_dir / "squash.txt"
         _write_lf(msg_file, "T01: merged check\n")
         self.assertEqual(task("squash", "-MessageFile", str(msg_file)).returncode, 0)
@@ -3291,6 +3374,16 @@ class CrewTests(unittest.TestCase):
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 7\n")
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        _write_lf(tool_dir.parent / "orca" / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(tool_dir.parent / "orca", [("worker_done", "ctx_codex", "rev", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
 
         head_before = _git(wt, ["rev-parse", "HEAD"], env)
         state_before = (t1_dir / "state.json").read_bytes()
@@ -3402,15 +3495,26 @@ sys.stdout.flush()
         t1_dir = tool_dir / "tasks" / "T01"
         state_path = t1_dir / "state.json"
         lock_path = t1_dir / "state.json.lock"
+        started_flag = tool_dir / "test_started.flag"
+        go_flag = tool_dir / "test_go.flag"
         done_flag = tool_dir / "test_done.flag"
+        hook_py = t1_dir / "wait_hook.py"
+        _write_lf(
+            hook_py,
+            (
+                "import time\nfrom pathlib import Path\n"
+                f"Path({str(started_flag)!r}).write_text('started', encoding='utf-8')\n"
+                "dl = time.monotonic() + 15.0\n"
+                f"while not Path({str(go_flag)!r}).exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.02)\n"
+                f"Path({str(done_flag)!r}).write_text('ok', encoding='utf-8')\n"
+            ),
+        )
 
         crew_file = tool_dir / "crew.json"
         crew = json.loads(crew_file.read_text(encoding="utf-8"))
-        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        crew["test_command"] = f'& "{sys.executable}" "{hook_py}"'
         _write_lf(crew_file, json.dumps(crew, indent=2))
-
-        holder = self._start_lock_holder(lock_path, env)
-        before_bytes = state_path.read_bytes()
 
         task_proc = subprocess.Popen(
             ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "r1", "-Root", str(tool_dir)],
@@ -3423,6 +3527,18 @@ sys.stdout.flush()
             errors="replace",
         )
         try:
+            deadline = time.monotonic() + 10.0
+            while not started_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not start before deadline")
+                time.sleep(0.02)
+            running_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(running_state["tests"]["r1"]["result"], "running")
+
+            holder = self._start_lock_holder(lock_path, env)
+            before_bytes = state_path.read_bytes()
+            _write_lf(go_flag, "go\n")
+
             deadline = time.monotonic() + 10.0
             while not done_flag.exists():
                 if time.monotonic() > deadline:
@@ -3445,6 +3561,9 @@ sys.stdout.flush()
             if task_proc.poll() is None:
                 task_proc.kill()
                 task_proc.wait(timeout=5)
+            for s in (task_proc.stdout, task_proc.stderr):
+                if s is not None:
+                    s.close()
 
         final_state = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(final_state.get("helper_note"), "written_while_locked")
@@ -3501,7 +3620,6 @@ sys.stdout.flush()
         self.assertEqual(state["orca"]["runs"]["r1-dev"]["dispatch"], "ctx_antigravity")
         self.assertIs(state["tests"]["during_dispatch"]["passed"], True)
 
-        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
         _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "T01 done", "done")])
         r_coll = _run_pwsh(
             TASK_PS1,
@@ -3516,6 +3634,7 @@ sys.stdout.flush()
         self.assertIs(state["tests"]["during_dispatch"]["passed"], True)
         self.assertIs(state["tests"]["during_collect"]["passed"], True)
 
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
         self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         base_delegate = base / "fake-delegate.ps1"
@@ -3550,6 +3669,17 @@ sys.stdout.flush()
         self.assertEqual(state["sessions"]["codex"], "codex-sess-1")
         self.assertIs(state["tests"]["during_run"]["passed"], True)
 
+        # Follow up with a passing review so T16 squash gate allows squash
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-review", "-PromptFile", str(t1_dir / "prompts" / "r1-review.md")).returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev2", "ok")])
+        self.assertEqual(task("collect", "-Name", "r2-review").returncode, 0)
+        state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+
         # Also check squash preserves concurrent state updates
         msg_file = t1_dir / "squash-msg.txt"
         _write_lf(msg_file, "T01: concurrent test\n")
@@ -3567,14 +3697,27 @@ sys.stdout.flush()
         self.assertEqual(task("start").returncode, 0)
         t1_dir = tool_dir / "tasks" / "T01"
         lock_path = t1_dir / "state.json.lock"
+        started_flag = tool_dir / "kill_started.flag"
+        go_flag = tool_dir / "kill_go.flag"
         done_flag = tool_dir / "kill_done.flag"
+        hook_py = t1_dir / "kill_hook.py"
+        _write_lf(
+            hook_py,
+            (
+                "import time\nfrom pathlib import Path\n"
+                f"Path({str(started_flag)!r}).write_text('started', encoding='utf-8')\n"
+                "dl = time.monotonic() + 15.0\n"
+                f"while not Path({str(go_flag)!r}).exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.02)\n"
+                f"Path({str(done_flag)!r}).write_text('ok', encoding='utf-8')\n"
+            ),
+        )
 
         crew_file = tool_dir / "crew.json"
         crew = json.loads(crew_file.read_text(encoding="utf-8"))
-        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        crew["test_command"] = f'& "{sys.executable}" "{hook_py}"'
         _write_lf(crew_file, json.dumps(crew, indent=2))
 
-        holder = self._start_lock_holder(lock_path, env)
         task_proc = subprocess.Popen(
             ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "after-kill", "-Root", str(tool_dir)],
             cwd=str(tool_dir),
@@ -3586,6 +3729,14 @@ sys.stdout.flush()
             errors="replace",
         )
         try:
+            deadline = time.monotonic() + 10.0
+            while not started_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not start before deadline")
+                time.sleep(0.02)
+            holder = self._start_lock_holder(lock_path, env)
+            _write_lf(go_flag, "go\n")
+
             deadline = time.monotonic() + 10.0
             while not done_flag.exists():
                 if time.monotonic() > deadline:
@@ -3606,6 +3757,9 @@ sys.stdout.flush()
             if task_proc.poll() is None:
                 task_proc.kill()
                 task_proc.wait(timeout=5)
+            for s in (task_proc.stdout, task_proc.stderr):
+                if s is not None:
+                    s.close()
 
         state = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
         self.assertIs(state["tests"]["after-kill"]["passed"], True)
@@ -3622,7 +3776,6 @@ sys.stdout.flush()
         t2_dir = tool_dir / "tasks" / "T02"
         card1 = t1_dir / "card.md"
         _write_lf(card1, card1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
-        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 99\n")
 
         t1_state_before = (t1_dir / "state.json").read_bytes()
         t2_state_before = (t2_dir / "state.json").read_bytes()
@@ -3639,6 +3792,7 @@ sys.stdout.flush()
         self.assertIn(f"STATE_LOCK_TIMEOUT {t1_dir / 'state.json.lock'}", r_test.stdout)
         self.assertEqual((t1_dir / "state.json").read_bytes(), t1_state_before)
 
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 99\n")
         t0 = time.monotonic()
         r_snap = task("snapshot", "-Name", "r1", task_id="T01", extra_env=short_wait)
         elapsed_snap = time.monotonic() - t0
@@ -3690,15 +3844,27 @@ sys.stdout.flush()
         card = t1_dir / "card.md"
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
 
+        started_flag = tool_dir / "retry_started.flag"
+        go_flag = tool_dir / "retry_go.flag"
         done_flag = tool_dir / "retry_done.flag"
+        hook_py = t1_dir / "retry_hook.py"
+        _write_lf(
+            hook_py,
+            (
+                "import time\nfrom pathlib import Path\n"
+                f"Path({str(started_flag)!r}).write_text('started', encoding='utf-8')\n"
+                "dl = time.monotonic() + 15.0\n"
+                f"while not Path({str(go_flag)!r}).exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.02)\n"
+                f"Path({str(done_flag)!r}).write_text('ok', encoding='utf-8')\n"
+            ),
+        )
         crew_file = tool_dir / "crew.json"
         crew = json.loads(crew_file.read_text(encoding="utf-8"))
-        crew["test_command"] = f'& "{sys.executable}" -c "from pathlib import Path; Path({str(done_flag)!r}).write_text(\'ok\')"'
+        crew["test_command"] = f'& "{sys.executable}" "{hook_py}"'
         _write_lf(crew_file, json.dumps(crew, indent=2))
 
         # Part A: brief reader handle on state.json is tolerated by atomic replacement retries
-        lock_holder = self._start_lock_holder(lock_path, env)
-        state_reader = self._start_lock_holder(state_path, env, mode="hold_state_read")
         task_proc = subprocess.Popen(
             ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "retry_ok", "-Root", str(tool_dir)],
             cwd=str(tool_dir),
@@ -3710,6 +3876,15 @@ sys.stdout.flush()
             errors="replace",
         )
         try:
+            deadline = time.monotonic() + 10.0
+            while not started_flag.exists():
+                if time.monotonic() > deadline:
+                    self.fail("test_command did not start before deadline")
+                time.sleep(0.02)
+            lock_holder = self._start_lock_holder(lock_path, env)
+            state_reader = self._start_lock_holder(state_path, env, mode="hold_state_read")
+            _write_lf(go_flag, "go\n")
+
             deadline = time.monotonic() + 10.0
             while not done_flag.exists():
                 if time.monotonic() > deadline:
@@ -3727,6 +3902,9 @@ sys.stdout.flush()
             if task_proc.poll() is None:
                 task_proc.kill()
                 task_proc.wait(timeout=5)
+            for s in (task_proc.stdout, task_proc.stderr):
+                if s is not None:
+                    s.close()
         self.assertIs(json.loads(state_path.read_text(encoding="utf-8"))["tests"]["retry_ok"]["passed"], True)
 
         # Part B: persistent unreplaceable state.json exhausts replace retries on snapshot, emits STATE_WRITE_FAILED, cleans temp file, releases lock
@@ -4249,6 +4427,939 @@ sys.stdout.flush()
         r = _run(["pwsh", "-NoProfile", "-Command", same_session], cwd=tool_dir, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("TEST_OK", r.stdout)
+
+    def test_t16_test_dirty_precondition_and_dirty_post_blocks_squash(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+
+        # 1a. Dirty tracked file -> test refuses without writing state or log
+        app = wt / "src" / "app.py"
+        app_orig = app.read_bytes()
+        _write_lf(app, "def ok():\n    return 9\n")
+        state_before = state_path.read_bytes()
+        r_dirty_tracked = task("test", "-Name", "dirty1")
+        self.assertNotEqual(r_dirty_tracked.returncode, 0)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertFalse((t1_dir / "logs" / "dirty1.log").exists())
+        app.write_bytes(app_orig)
+
+        # 1b. Untracked non-ignored file in a subdir -> test refuses without writing state
+        sub_new = wt / "newsub" / "extra.py"
+        _write_lf(sub_new, "x = 1\n")
+        r_dirty_untracked = task("test", "-Name", "dirty2")
+        self.assertNotEqual(r_dirty_untracked.returncode, 0)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        shutil.rmtree(wt / "newsub")
+
+        # 1c. HEAD moved off state.head -> test refuses without writing state
+        base_head = _git(wt, ["rev-parse", "HEAD"], env)
+        _git(wt, ["commit", "--allow-empty", "-m", "unrecorded"], env)
+        r_head_moved = task("test", "-Name", "dirty3")
+        self.assertNotEqual(r_head_moved.returncode, 0)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        _git(wt, ["reset", "--hard", base_head], env)
+
+        # 2. Test command dirties tracked & untracked files (plus ignored __pycache__): marked clean=False & listed; squash refuses
+        _write_lf(app, "def ok():\n    return 10\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        dirty_script = t1_dir / "dirty_test.py"
+        _write_lf(
+            dirty_script,
+            (
+                "import pathlib\n"
+                "pathlib.Path('src/app.py').write_text('def ok():\\n    return 11\\n', encoding='utf-8')\n"
+                "pathlib.Path('unignored_output.txt').write_text('dirty\\n', encoding='utf-8')\n"
+                "pathlib.Path('__pycache__').mkdir(exist_ok=True)\n"
+                "pathlib.Path('__pycache__/ignored.pyc').write_bytes(b'00')\n"
+                "print('SUITE core ran=1 failed=0 skipped=0 seconds=0.1 OK')\n"
+            ),
+        )
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -X utf8 "{dirty_script}"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        r_dirty_run = task("test", "-Name", "dirty_post")
+        self.assertEqual(r_dirty_run.returncode, 0, r_dirty_run.stdout + r_dirty_run.stderr)
+        entry = json.loads(state_path.read_text(encoding="utf-8"))["tests"]["dirty_post"]
+        self.assertIs(entry["clean"], False)
+        self.assertEqual(entry["result"], "passed")
+        self.assertIn("src/app.py", entry["dirty_files"])
+        self.assertIn("unignored_output.txt", entry["dirty_files"])
+        self.assertFalse(any("__pycache__" in f for f in entry["dirty_files"]))
+
+        # Reset clean worktree and supply PASS review -> squash still refuses because dirty_post wasn't clean!
+        _git(wt, ["checkout", "--", "src/app.py"], env)
+        (wt / "unignored_output.txt").unlink()
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
+
+        msg = t1_dir / "squash.txt"
+        _write_lf(msg, "T01: dirty post test block\n")
+        r_sq = task("squash", "-MessageFile", str(msg))
+        self.assertNotEqual(r_sq.returncode, 0)
+        self.assertIn("GATE_REFUSED", r_sq.stdout)
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+
+    def test_t16_squash_gate_refuses_all_invalid_cases(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        crew_file = tool_dir / "crew.json"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
+        msg = t1_dir / "squash.txt"
+        _write_lf(msg, "T01: gate check\n")
+
+        def assert_gate_refused(expect_substr: str = "") -> str:
+            head_before = _git(wt, ["rev-parse", "HEAD"], env)
+            state_before = json.loads(state_path.read_text(encoding="utf-8"))
+            r_sq = task("squash", "-MessageFile", str(msg))
+            self.assertEqual(r_sq.returncode, 1, r_sq.stdout + r_sq.stderr)
+            self.assertRegex(r_sq.stdout, r"(?m)^GATE_REFUSED ")
+            if expect_substr:
+                self.assertIn(expect_substr, r_sq.stdout)
+            self.assertNotIn("GATE_OK", r_sq.stdout)
+            self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+            self.assertEqual(_git(wt, ["rev-parse", "HEAD"], env), head_before)
+            self.assertNotIn("squashed", json.loads(state_path.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), state_before)
+            return r_sq.stdout
+
+        def pass_review(name: str) -> None:
+            self.assertEqual(task("prompt", "-Template", "review", "-Name", name).returncode, 0)
+            self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", name).returncode, 0)
+            _write_lf(orca_dir / "transcript.json", json.dumps({
+                "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                    {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+                ]}}
+            }))
+            _write_inbox(orca_dir, [("worker_done", "ctx_codex", name, "ok")])
+            self.assertEqual(task("collect", "-Name", name).returncode, 0)
+
+        # (1) No test and no review
+        assert_gate_refused()
+
+        # Pass review on r1 so remaining test failures isolate the test gate
+        pass_review("r1-review")
+        assert_gate_refused("测试")
+
+        # (2a) Failed test
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        orig_cmd = crew["test_command"]
+        crew["test_command"] = f'& "{sys.executable}" -c "import sys; sys.exit(1)"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "t_fail").returncode, 1)
+        assert_gate_refused()
+
+        # (2b) Timeout test
+        crew["test_timeout_seconds"] = 2
+        crew["test_command"] = f'& "{sys.executable}" -c "import time; time.sleep(30)"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "t_to").returncode, 1)
+        assert_gate_refused()
+
+        # (11) Legacy test record without tree -> GATE_REFUSED mentions re-running test
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["tests"] = {"legacy_ok": {"passed": True, "result": "passed", "seconds": 1, "summary": "TEST_OK exit=0 wall=1s"}}
+        _write_lf(state_path, json.dumps(st, indent=2))
+        assert_gate_refused("重跑 test")
+
+        # Pass valid test on r1 with orig_cmd
+        crew["test_timeout_seconds"] = 1200
+        crew["test_command"] = orig_cmd
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "t_r1").returncode, 0)
+
+        # (4) test_command changed after passing test -> refused
+        crew["test_command"] = orig_cmd + " # changed"
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        assert_gate_refused()
+        crew["test_command"] = orig_cmd
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        # (10) crew.json python changed (same behavior via junction/copy path) -> refused
+        alt_py = tool_dir.parent / "alt_py_dir" / "python.exe"
+        alt_py.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sys.executable, alt_py)
+        crew["python"] = str(alt_py)
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        assert_gate_refused()
+        crew["python"] = sys.executable
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        # (3) F3 isolation: New snapshot r2 taken after t_r1 -> update review to PASS on r2 FIRST while keeping ONLY old-tree t_r1 -> refused specifically due to expired test!
+        st_clean = json.loads(state_path.read_text(encoding="utf-8"))
+        st_clean["tests"] = {"t_r1": st_clean["tests"]["t_r1"]}
+        _write_lf(state_path, json.dumps(st_clean, indent=2))
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 3\n")
+        self.assertEqual(task("snapshot", "-Name", "r2").returncode, 0)
+        pass_review("r2-rev-only-old-test")
+        assert_gate_refused("已过期")
+
+        # (6) F3 isolation: Advance to r3 and pass t_r3, leaving latest review r2-rev-only-old-test on r2 -> refused specifically for old code tree
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 4\n")
+        self.assertEqual(task("snapshot", "-Name", "r3").returncode, 0)
+        self.assertEqual(task("test", "-Name", "t_r3").returncode, 0)
+        assert_gate_refused("旧代码树")
+
+        # (5) Remove reviews entirely -> no review -> refused
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["orca"]["runs"] = {}
+        _write_lf(state_path, json.dumps(st, indent=2))
+        assert_gate_refused("审查")
+
+        # (7) Review verdict is NEEDS_CHANGES and not accepted -> refused
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r2-rev-nc").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-nc").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** issue\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "nc", "ok")])
+        self.assertEqual(task("collect", "-Name", "r2-rev-nc").returncode, 0)
+        assert_gate_refused()
+
+        # (9a) Review verdict PASS, but worker outcome=failed -> refused
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-outfail", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-nc.md")).returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "fail", "ok")], outcome="failed")
+        self.assertEqual(task("collect", "-Name", "r2-rev-outfail").returncode, 1)
+        assert_gate_refused("收集未成功")
+
+        # (9b) Review verdict PASS & outcome succeeded, but readonly check failed -> refused + prints COLLECT_FAILED (F4)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-chkfail", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-nc.md")).returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 999\n")
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "chkfail", "ok")], outcome="succeeded")
+        r_chkfail_col = task("collect", "-Name", "r2-rev-chkfail")
+        self.assertEqual(r_chkfail_col.returncode, 1)
+        self.assertIn("COLLECT_FAILED", r_chkfail_col.stdout)
+        self.assertNotIn("COLLECT_OK", r_chkfail_col.stdout)
+        _git(wt, ["checkout", "--", "src/app.py"], env)
+        assert_gate_refused("CHECK_FAILED")
+
+        # Pass a valid review, THEN dispatch a newer uncollected review (8) -> latest is uncollected -> refused
+        pass_review("r2-rev-pass")
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-pend", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-pass.md")).returncode, 0)
+        assert_gate_refused("尚未 collect")
+
+    def test_t16_squash_gate_resync_same_snapshot_redispatch_and_run_fallback(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        env = _clean_env(base / "home")
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+
+        # Case A (Acceptance 5): PASS review -> snapshot -Force AGENTS.md -> refused -> retest + rereview PASS -> squash OK
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        wt1 = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        c1 = t1_dir / "card.md"
+        _write_lf(c1, c1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 20\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T01").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T01").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T01").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", task_id="T01").returncode, 0)
+        r1_msg_ts = _now_ms(5)
+        old_long_pass = ("详细审查意见...\n" * 30) + "PASS"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": r1_msg_ts, "blocks": [{"type": "text", "text": old_long_pass}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T01").returncode, 0)
+
+        _write_lf(wt1 / "AGENTS.md", "# Updated\n")
+        self.assertEqual(task("snapshot", "-Name", "agents-md", "-Force", task_id="T01").returncode, 0)
+        msg1 = t1_dir / "sq.txt"
+        _write_lf(msg1, "T01: resync check\n")
+        self.assertEqual(task("squash", "-MessageFile", str(msg1), task_id="T01").returncode, 1)
+
+        self.assertEqual(task("test", "-Name", "r2", task_id="T01").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "AGENTS", task_id="T01").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rereview", "-Resume", task_id="T01").returncode, 0)
+
+        # (F1-1) Transcript only has pre-dispatch old PASS and worker_done body lacks verdict -> COLLECT_FAILED, gate refuses
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "rev2", "ok")])
+        r_stale_col = task("collect", "-Name", "r2-rereview", task_id="T01")
+        self.assertEqual(r_stale_col.returncode, 1, r_stale_col.stdout + r_stale_col.stderr)
+        self.assertIn("COLLECT_FAILED", r_stale_col.stdout)
+        self.assertIn("REVIEW_VERDICT_MISSING", r_stale_col.stdout)
+        self.assertEqual(task("squash", "-MessageFile", str(msg1), task_id="T01").returncode, 1)
+
+        # (F1-2a) Current round worker_done delivers short NEEDS_CHANGES -> NOT overwritten by long old PASS
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "rev2", "新问题\nNEEDS_CHANGES")])
+        r_nc_body = task("collect", "-Name", "r2-rereview", task_id="T01")
+        self.assertEqual(r_nc_body.returncode, 0, r_nc_body.stdout + r_nc_body.stderr)
+        self.assertIn("review=NEEDS_CHANGES", r_nc_body.stdout)
+        self.assertEqual(task("squash", "-MessageFile", str(msg1), task_id="T01").returncode, 1)
+
+        # (F1-2b) Current round post-dispatch transcript message delivers short NEEDS_CHANGES -> NOT overwritten by old PASS
+        r2_nc_ts = _now_ms(5)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": r1_msg_ts, "blocks": [{"type": "text", "text": old_long_pass}]},
+                {"role": "assistant", "timestamp": r2_nc_ts, "blocks": [{"type": "text", "text": "复审仍有问题\nNEEDS_CHANGES"}]},
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "rev2", "ok")])
+        r_nc_tr = task("collect", "-Name", "r2-rereview", task_id="T01")
+        self.assertEqual(r_nc_tr.returncode, 0, r_nc_tr.stdout + r_nc_tr.stderr)
+        self.assertIn("review=NEEDS_CHANGES", r_nc_tr.stdout)
+        self.assertEqual(task("squash", "-MessageFile", str(msg1), task_id="T01").returncode, 1)
+
+        # (F1-3) Current round delivers post-dispatch PASS -> gate succeeds!
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": r1_msg_ts, "blocks": [{"type": "text", "text": old_long_pass}]},
+                {"role": "assistant", "timestamp": r2_nc_ts, "blocks": [{"type": "text", "text": "复审仍有问题\nNEEDS_CHANGES"}]},
+                {"role": "assistant", "timestamp": r2_nc_ts + 50, "blocks": [{"type": "text", "text": "确认已解决\nPASS"}]},
+            ]}}
+        }, ensure_ascii=False))
+        r_pass_tr = task("collect", "-Name", "r2-rereview", task_id="T01")
+        self.assertEqual(r_pass_tr.returncode, 0, r_pass_tr.stdout + r_pass_tr.stderr)
+        self.assertIn("COLLECT_OK", r_pass_tr.stdout)
+        self.assertIn("review=PASS", r_pass_tr.stdout)
+        r_sq1 = task("squash", "-MessageFile", str(msg1), task_id="T01")
+        self.assertEqual(r_sq1.returncode, 0, r_sq1.stdout + r_sq1.stderr)
+        self.assertIn("GATE_OK r2-rereview PASS", r_sq1.stdout)
+
+        # Case B (Acceptance 6): Re-dispatch PASS on SAME snapshot reuses prior test + prompt -> squash OK without retesting
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+        wt2 = tool_dir / "wt" / "T02"
+        t2_dir = tool_dir / "tasks" / "T02"
+        c2 = t2_dir / "card.md"
+        _write_lf(c2, c2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 21\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T02").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", task_id="T02").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** fix\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev1", "nc")])
+        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T02").returncode, 0)
+
+        old_prompt = t2_dir / "prompts" / "r1-review.md"
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review-2", "-PromptFile", str(old_prompt), task_id="T02").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev2", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review-2", task_id="T02").returncode, 0)
+        msg2 = t2_dir / "sq.txt"
+        _write_lf(msg2, "T02: same snapshot redispatch\n")
+        r_sq2 = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq2.returncode, 0, r_sq2.stdout + r_sq2.stderr)
+        self.assertIn("GATE_OK r1-review-2 PASS", r_sq2.stdout)
+
+        # Case C (Acceptance 7): run fallback path recorded under state.runs and treated equally by squash
+        self.assertEqual(task("start", task_id="T03").returncode, 0)
+        wt3 = tool_dir / "wt" / "T03"
+        t3_dir = tool_dir / "tasks" / "T03"
+        c3 = t3_dir / "card.md"
+        _write_lf(c3, c3.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt3 / "src" / "app.py", "def ok():\n    return 22\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T03").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T03").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T03").returncode, 0)
+        self.assertEqual(
+            task("run", "-Runner", "codex", "-Name", "r1-review", "-Delegate", str(fake_delegate), task_id="T03",
+                 extra_env={"FAKE_DELEGATE_ACTION": "codex_r1"}).returncode,
+            0,
+        )
+        msg3 = t3_dir / "sq.txt"
+        _write_lf(msg3, "T03: run fallback\n")
+        r_sq3_nc = task("squash", "-MessageFile", str(msg3), task_id="T03")
+        self.assertEqual(r_sq3_nc.returncode, 1)
+        self.assertIn("GATE_REFUSED", r_sq3_nc.stdout)
+
+        r_run_pass = task("run", "-Runner", "codex", "-Name", "r1-review-2", "-PromptFile", str(t3_dir / "prompts" / "r1-review.md"),
+                          "-Delegate", str(fake_delegate), task_id="T03")
+        self.assertEqual(r_run_pass.returncode, 0, r_run_pass.stdout + r_run_pass.stderr)
+        t3_state = json.loads((t3_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertTrue(t3_state["runs"]["r1-review-2"]["collected_ok"])
+        self.assertEqual(t3_state["runs"]["r1-review-2"]["verdict"], "PASS")
+        r_sq3_ok = task("squash", "-MessageFile", str(msg3), task_id="T03")
+        self.assertEqual(r_sq3_ok.returncode, 0, r_sq3_ok.stdout + r_sq3_ok.stderr)
+        self.assertIn("GATE_OK r1-review-2 PASS", r_sq3_ok.stdout)
+
+    def test_t16_accept_command_and_squash_gate(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        repo = base / "repo"
+        env = _clean_env(base / "home")
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+
+        # Part A: dispatch path + 5 ACCEPT_REFUSED cases + accept + status + squash GATE_OK ACCEPTED
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        wt1 = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state1 = t1_dir / "state.json"
+        c1 = t1_dir / "card.md"
+        _write_lf(c1, c1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 30\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T01").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T01").returncode, 0)
+
+        triage1 = t1_dir / "r1-triage.md"
+        _write_lf(triage1, "- F1: deferred\n")
+        outside_triage = tool_dir / "outside.md"
+        _write_lf(outside_triage, "outside\n")
+        sibling_triage = tool_dir / "tasks" / "T010" / "sib.md"
+        _write_lf(sibling_triage, "sibling prefix\n")
+
+        def assert_accept_refused(*args: str, tid: str = "T01", expect_substr: str = "") -> None:
+            st_p = tool_dir / "tasks" / tid / "state.json"
+            before = st_p.read_bytes()
+            r_acc = task("accept", *args, task_id=tid)
+            self.assertNotEqual(r_acc.returncode, 0, r_acc.stdout + r_acc.stderr)
+            self.assertRegex(r_acc.stdout, r"(?m)^ACCEPT_REFUSED ")
+            if expect_substr:
+                self.assertIn(expect_substr, r_acc.stdout)
+            self.assertEqual(st_p.read_bytes(), before)
+
+        # (Refusal 4) Verdict is PASS, not NEEDS_CHANGES
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r0-pass", task_id="T01").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r0-pass", task_id="T01").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r0p", "ok")])
+        self.assertEqual(task("collect", "-Name", "r0-pass", task_id="T01").returncode, 0)
+        assert_accept_refused("-Name", "r0-pass", "-Items", str(triage1), expect_substr="NEEDS_CHANGES")
+
+        # (Refusal 1, F3 isolation) Cleanly collected NEEDS_CHANGES review r0-review, followed by a newer dispatch r1-review -> refusing r0-review MUST be ONLY because it is not the latest review!
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r0-review", "-PromptFile", str(t1_dir / "prompts" / "r0-pass.md"), task_id="T01").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** old nc\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r0", "nc")])
+        self.assertEqual(task("collect", "-Name", "r0-review", task_id="T01").returncode, 0)
+
+        # New uncollected review r1-review supersedes r0-review
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(t1_dir / "prompts" / "r0-pass.md"), task_id="T01").returncode, 0)
+        # (Refusal 1) Older collected NEEDS_CHANGES review r0-review is refused specifically for not being latest
+        assert_accept_refused("-Name", "r0-review", "-Items", str(triage1), expect_substr="不是派发时间最晚的那次审查")
+        # (Refusal 3a) Latest review r1-review not collected yet
+        assert_accept_refused("-Name", "r1-review", "-Items", str(triage1))
+
+        # (Refusal 3b) Collect failed (outcome=failed even with NEEDS_CHANGES)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** minor\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "fail")], outcome="failed")
+        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T01").returncode, 1)
+        assert_accept_refused("-Name", "r1-review", "-Items", str(triage1))
+
+        # Collect cleanly with NEEDS_CHANGES
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "ok")], outcome="succeeded")
+        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T01").returncode, 0)
+
+        # (Refusal 5) Missing triage file, outside task dir, sibling prefix T010
+        assert_accept_refused("-Name", "r1-review", "-Items", str(t1_dir / "missing.md"))
+        assert_accept_refused("-Name", "r1-review", "-Items", str(outside_triage))
+        assert_accept_refused("-Name", "r1-review", "-Items", str(sibling_triage))
+
+        # Succeeds when all conditions hold (pass relative path from base? No, pass relative/abs inside T01)
+        r_acc_ok = task("accept", "-Name", "r1-review", "-Items", str(triage1), task_id="T01")
+        self.assertEqual(r_acc_ok.returncode, 0, r_acc_ok.stdout + r_acc_ok.stderr)
+        self.assertIn("ACCEPTED r1-review", r_acc_ok.stdout)
+        rec = json.loads(state1.read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+        self.assertEqual(rec["accepted_items"], "r1-triage.md")
+        self.assertTrue(rec["accepted_at"])
+
+        r_st1 = task("status", task_id="T01")
+        self.assertEqual(r_st1.returncode, 0, r_st1.stdout + r_st1.stderr)
+        self.assertIn("门禁：可合并（主控接受 r1-review）", r_st1.stdout)
+
+        msg1 = t1_dir / "sq.txt"
+        _write_lf(msg1, "T01: accept squash\n")
+        r_sq1 = task("squash", "-MessageFile", str(msg1), task_id="T01")
+        self.assertEqual(r_sq1.returncode, 0, r_sq1.stdout + r_sq1.stderr)
+        self.assertIn("GATE_OK r1-review ACCEPTED r1-triage.md", r_sq1.stdout)
+        self.assertIn("SQUASHED", r_sq1.stdout)
+
+        # Part B: run fallback path accept + (Refusal 2) wrong tree + post-accept new snapshot blocks squash
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+        wt2 = tool_dir / "wt" / "T02"
+        t2_dir = tool_dir / "tasks" / "T02"
+        c2 = t2_dir / "card.md"
+        _write_lf(c2, c2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 31\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T02").returncode, 0)
+        self.assertEqual(
+            task("run", "-Runner", "codex", "-Name", "r1-review", "-Delegate", str(fake_delegate), task_id="T02",
+                 extra_env={"FAKE_DELEGATE_ACTION": "codex_r1"}).returncode,
+            0,
+        )
+        triage2 = t2_dir / "checks" / "r1-triage.md"
+        _write_lf(triage2, "- F1: accepted\n")
+        self.assertEqual(task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02").returncode, 0)
+        r_st2 = task("status", task_id="T02")
+        self.assertIn("门禁：可合并（主控接受 r1-review）", r_st2.stdout)
+
+        # Taking a new snapshot invalidates the accepted review in BOTH squash AND subsequent accept on r1-review (Refusal 2)
+        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 32\n")
+        self.assertEqual(task("snapshot", "-Name", "r2", task_id="T02").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r2", task_id="T02").returncode, 0)
+        msg2 = t2_dir / "sq.txt"
+        _write_lf(msg2, "T02: after snapshot\n")
+        r_sq2_refused = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq2_refused.returncode, 1)
+        self.assertIn("GATE_REFUSED", r_sq2_refused.stdout)
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T02-wip"], env), "")
+        assert_accept_refused("-Name", "r1-review", "-Items", str(triage2), tid="T02")
+
+        # Retest is still valid on r2; fresh NEEDS_CHANGES review + accept on r2 succeeds
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r2-review", task_id="T02").returncode, 0)
+        self.assertEqual(
+            task("run", "-Runner", "codex", "-Name", "r2-review", "-Delegate", str(fake_delegate), task_id="T02",
+                 extra_env={"FAKE_DELEGATE_ACTION": "codex_r1"}).returncode,
+            0,
+        )
+        self.assertEqual(task("accept", "-Name", "r2-review", "-Items", str(triage2), task_id="T02").returncode, 0)
+        r_sq2_ok = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq2_ok.returncode, 0, r_sq2_ok.stdout + r_sq2_ok.stderr)
+        self.assertIn("GATE_OK r2-review ACCEPTED checks/r1-triage.md", r_sq2_ok.stdout)
+
+    def test_t16_start_baseline_detection_and_prompt_prev_and_stale(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        repo = base / "repo"
+        env = _clean_env(base / "home")
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+
+        # (Acceptance 9) Baseline test sharing across tasks
+        r_s1 = task("start", task_id="T01")
+        self.assertEqual(r_s1.returncode, 0, r_s1.stdout + r_s1.stderr)
+        self.assertIn("BASE_UNTESTED", r_s1.stdout)
+
+        # Dirty post-test in T01 does NOT count as BASE_TESTED for T02
+        wt1 = tool_dir / "wt" / "T01"
+        orig_cmd = crew["test_command"]
+        dirty_py = tool_dir / "tasks" / "T01" / "mkdirty.py"
+        _write_lf(dirty_py, "import pathlib; pathlib.Path('dirty.txt').write_text('x')\n")
+        crew["test_command"] = f'& "{sys.executable}" "{dirty_py}"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "dirty_base", task_id="T01").returncode, 0)
+        (wt1 / "dirty.txt").unlink()
+        crew["test_command"] = orig_cmd
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertIn("BASE_UNTESTED", task("start", task_id="T02").stdout)
+
+        # Clean pass on T01 baseline -> T03 gets BASE_TESTED T01/clean_base
+        self.assertEqual(task("test", "-Name", "clean_base", task_id="T01").returncode, 0)
+        r_s3 = task("start", task_id="T03")
+        self.assertEqual(r_s3.returncode, 0, r_s3.stdout + r_s3.stderr)
+        self.assertIn("BASE_TESTED T01/clean_base", r_s3.stdout)
+
+        # Changing crew.json python only -> T04 gets BASE_UNTESTED
+        alt_py = base / "alt_py" / "python.exe"
+        alt_py.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sys.executable, alt_py)
+        crew["python"] = str(alt_py)
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertIn("BASE_UNTESTED", task("start", task_id="T04").stdout)
+
+        # Restore python, change test_command -> T05 gets BASE_UNTESTED
+        crew["python"] = sys.executable
+        crew["test_command"] = orig_cmd + " # changed"
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertIn("BASE_UNTESTED", task("start", task_id="T05").stdout)
+
+        # Restore test_command, advance master tree -> T06 gets BASE_UNTESTED
+        crew["test_command"] = orig_cmd
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        _write_lf(repo / "README.md", "new base tree\n")
+        _git(repo, ["add", "README.md"], env)
+        _git(repo, ["commit", "-m", "advance base"], env)
+        self.assertIn("BASE_UNTESTED", task("start", task_id="T06").stdout)
+
+        # (Acceptance 10 & 11) PROMPT_STALE + {{PREV}} points to latest review dispatch HEAD (use T06 on latest master)
+        wt6 = tool_dir / "wt" / "T06"
+        t6_dir = tool_dir / "tasks" / "T06"
+        c6 = t6_dir / "card.md"
+        _write_lf(c6, c6.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt6 / "src" / "app.py", "def ok():\n    return 100\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T06").returncode, 0)
+        r1_sha = _git(wt6, ["rev-parse", "HEAD"], env)
+
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T06").returncode, 0)
+        r1_rev_prompt = t6_dir / "prompts" / "r1-review.md"
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", task_id="T06").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** bug\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "nc")])
+        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T06").returncode, 0)
+
+        # Fix snapshot r2, then snapshot -Force AGENTS.md r3
+        _write_lf(wt6 / "src" / "app.py", "def ok():\n    return 200\n")
+        self.assertEqual(task("snapshot", "-Name", "r2", task_id="T06").returncode, 0)
+        r2_sha = _git(wt6, ["rev-parse", "HEAD"], env)
+
+        # Try stale r1_rev_prompt on dispatch (codex, agy -Role review, -Resume) and run -> PROMPT_STALE, zero side effects
+        calls_log = orca_dir / "calls.log"
+        for args in (
+            ("dispatch", "-Runner", "codex", "-Name", "stale1", "-PromptFile", str(r1_rev_prompt)),
+            ("dispatch", "-Runner", "agy", "-Role", "review", "-Name", "stale2", "-PromptFile", str(r1_rev_prompt)),
+            ("dispatch", "-Runner", "codex", "-Resume", "-Name", "stale3", "-PromptFile", str(r1_rev_prompt)),
+            ("run", "-Runner", "codex", "-Name", "stale4", "-PromptFile", str(r1_rev_prompt), "-Delegate", str(fake_delegate)),
+        ):
+            calls_before = calls_log.read_bytes()
+            state_before = (t6_dir / "state.json").read_bytes()
+            r_stale = task(*args, task_id="T06")
+            self.assertEqual(r_stale.returncode, 1, r_stale.stdout + r_stale.stderr)
+            self.assertIn(f"PROMPT_STALE {args[args.index('-Name') + 1]}", r_stale.stdout)
+            self.assertEqual(calls_log.read_bytes(), calls_before)
+            self.assertEqual((t6_dir / "state.json").read_bytes(), state_before)
+
+        # Take r3 (snapshot -Force AGENTS.md) and generate rereview prompt: {{PREV}} must equal r1_sha, NOT r2_sha!
+        _write_lf(wt6 / "AGENTS.md", "# Updated rules\n")
+        self.assertEqual(task("snapshot", "-Name", "r3", "-Force", task_id="T06").returncode, 0)
+        r3_sha = _git(wt6, ["rev-parse", "HEAD"], env)
+        r_rrp = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1", task_id="T06")
+        self.assertEqual(r_rrp.returncode, 0, r_rrp.stdout + r_rrp.stderr)
+        rrp_text = (t6_dir / "prompts" / "r2-rereview.md").read_text(encoding="utf-8")
+        self.assertIn(f"上一轮快照 `{r1_sha}`", rrp_text)
+        self.assertIn(f"git diff {r1_sha} {r3_sha}", rrp_text)
+        self.assertNotIn(r2_sha, rrp_text)
+
+    def test_t16_status_distinguishes_all_test_states_and_gate_line(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        crew_file = tool_dir / "crew.json"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+
+        # Spawn a real killed task.ps1 test -> leaves result="running" with dead PID -> 未完成
+        flag_started = tool_dir / "kill_mid_started.flag"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = (
+            f'& "{sys.executable}" -c "import time; from pathlib import Path; '
+            f'Path({str(flag_started)!r}).write_text(\'ok\'); time.sleep(30)"'
+        )
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        mid_proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "killed_mid", "-Root", str(tool_dir)],
+            cwd=str(tool_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not flag_started.exists():
+                if time.monotonic() > deadline:
+                    self.fail("killed_mid did not start")
+                time.sleep(0.02)
+            # While mid_proc is genuinely running, status reports 运行中!
+            r_live = task("status")
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            self.assertRegex(r_live.stdout, r"(?m)^TEST killed_mid\b.*\bstate=运行中\b")
+        finally:
+            if mid_proc.poll() is None:
+                mid_proc.kill()
+                mid_proc.wait(timeout=5)
+            for s in (mid_proc.stdout, mid_proc.stderr):
+                if s is not None:
+                    s.close()
+
+        # Run old_snap passing test on base, then advance to r1 so old_snap becomes 已过期
+        crew["test_command"] = f'& "{sys.executable}" -c "print(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "old_tree_test").returncode, 0)
+
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 50\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+
+        # Current-tree hash-expired test: run with cmd_a, then change test_command to cmd_b
+        crew["test_command"] = f'& "{sys.executable}" -c "print(\'cmd_a\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "old_hash_test").returncode, 0)
+
+        # Timeout test on current cmd
+        crew["test_timeout_seconds"] = 1
+        crew["test_command"] = f'& "{sys.executable}" -c "import time; time.sleep(20)"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "cur_to").returncode, 1)
+
+        # Failed test on current cmd
+        crew["test_timeout_seconds"] = 1200
+        crew["test_command"] = f'& "{sys.executable}" -c "import sys; sys.exit(1)"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "cur_fail").returncode, 1)
+
+        # Passing test on current cmd (also set earlier tests to current hash? No, cur_to/cur_fail match if we update or run final cmd)
+        # Keep cur_fail & cur_to matching final cmd by passing a flag or env? Use python snippet that inspects env!
+        crew["test_command"] = (
+            f'& "{sys.executable}" -c "import os, sys, time; '
+            "m = os.environ.get('T16_MODE', 'pass'); "
+            "sys.exit(1) if m == 'fail' else (time.sleep(20) if m == 'to' else print('ok'))\""
+        )
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "cur_pass").returncode, 0)
+        self.assertEqual(task("test", "-Name", "cur_fail_same", extra_env={"T16_MODE": "fail"}).returncode, 1)
+        crew["test_timeout_seconds"] = 1
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+        self.assertEqual(task("test", "-Name", "cur_to_same", extra_env={"T16_MODE": "to"}).returncode, 1)
+        crew["test_timeout_seconds"] = 1200
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        # Add a live running sleeper PID + dead PID + mismatched start-time on current PID + legacy record
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait(timeout=5)) if sleeper.poll() is None else None)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        cur_tree = _git(wt, ["rev-parse", "HEAD^{tree}"], env)
+        expected_hash = hashlib.sha256(f"{crew['test_command']}\0{sys.executable}".encode("utf-8")).hexdigest()
+        state["tests"]["fake_dead"] = {
+            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
+            "command_hash": expected_hash, "pid": 99999999, "pid_started": "2020-01-01T00:00:00Z",
+        }
+        state["tests"]["fake_reused"] = {
+            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
+            "command_hash": expected_hash, "pid": sleeper.pid, "pid_started": "2020-01-01T00:00:00Z",
+        }
+        state["tests"]["live_sleeper"] = {
+            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
+            "command_hash": expected_hash, "pid": sleeper.pid,
+        }
+        state["tests"]["legacy_entry"] = {"passed": True, "seconds": 1, "summary": "TEST_OK exit=0 wall=1s"}
+        _write_lf(state_path, json.dumps(state, indent=2))
+
+        r_st = task("status")
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        st_lines = r_st.stdout.splitlines()
+        t_map = {ln.split()[1]: ln for ln in st_lines if ln.startswith("TEST ")}
+        self.assertIn("state=未完成", t_map["killed_mid"])
+        self.assertIn("state=未完成", t_map["fake_dead"])
+        self.assertIn("state=未完成", t_map["fake_reused"])
+        self.assertIn("state=运行中", t_map["live_sleeper"])
+        self.assertIn("state=通过", t_map["cur_pass"])
+        self.assertIn("state=失败", t_map["cur_fail_same"])
+        self.assertIn("state=超时", t_map["cur_to_same"])
+        self.assertIn("state=已过期", t_map["old_tree_test"])
+        self.assertIn("state=已过期", t_map["old_hash_test"])
+        self.assertIn("state=旧格式", t_map["legacy_entry"])
+
+        gate_line = next(ln for ln in st_lines if ln.startswith("门禁："))
+        self.assertIn("门禁：不可合并（", gate_line)
+        self.assertIn(expected_hash[:12], gate_line)
+
+        # Clean up non-running reviews/tests, add PASS review -> 门禁：可合并（审查通过 r1-review）
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")])
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
+
+        r_st_ok = task("status")
+        gate_ok_line = next(ln for ln in r_st_ok.stdout.splitlines() if ln.startswith("门禁："))
+        self.assertIn("门禁：可合并（审查通过 r1-review）", gate_ok_line)
+        self.assertIn(expected_hash[:12], gate_ok_line)
+
+    def test_t16_run_pending_record_and_collect_consistency_f2_f4(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        base = tool_dir.parent
+        repo = base / "repo"
+        env = _clean_env(base / "home")
+        fake_delegate = base / "fake-delegate.ps1"
+        _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
+
+        # Part A (F2): pending run review record blocks squash even if prior PASS exists on same tree
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        wt1 = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        c1 = t1_dir / "card.md"
+        _write_lf(c1, c1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 60\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T01").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T01").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T01").returncode, 0)
+        self.assertEqual(task("run", "-Runner", "codex", "-Name", "r1-review", "-Delegate", str(fake_delegate), task_id="T01").returncode, 0)
+        r1_sha = _git(wt1, ["rev-parse", "HEAD"], env)
+        r1_tree = _git(wt1, ["rev-parse", "HEAD^{tree}"], env)
+
+        wait_flag = tool_dir / "run_started.flag"
+        stop_flag = tool_dir / "run_stop.flag"
+        slow_delegate = base / "slow-delegate.ps1"
+        _write_lf(
+            slow_delegate,
+            f"param([string]$Runner,[string]$Mode,[string]$Workspace,[string]$PromptFile,[string]$Session='',[double]$GuardMinutes=60,[string]$Root='')\n"
+            f"[IO.File]::WriteAllText('{wait_flag}', 'go')\n"
+            f"for ($i = 0; $i -lt 300; $i++) {{\n"
+            f"    if (Test-Path -LiteralPath '{stop_flag}') {{ exit 1 }}\n"
+            f"    Start-Sleep -Milliseconds 50\n"
+            f"}}\n",
+        )
+        run_proc = subprocess.Popen(
+            [
+                "pwsh", "-NoProfile", "-File", str(TASK_PS1), "run",
+                "-Task", "T01", "-Runner", "codex", "-Name", "r2-review",
+                "-PromptFile", str(t1_dir / "prompts" / "r1-review.md"),
+                "-Root", str(tool_dir), "-Delegate", str(slow_delegate),
+            ],
+            cwd=str(base),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not wait_flag.exists():
+                if run_proc.poll() is not None:
+                    out, err = run_proc.communicate()
+                    self.fail(f"slow run exited early: {out}\n{err}")
+                if time.monotonic() > deadline:
+                    self.fail("slow run did not reach delegate start")
+                time.sleep(0.02)
+
+            state_mid = json.loads((t1_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertIn("r2-review", state_mid.get("runs", {}), state_mid)
+            pending_rec = state_mid["runs"]["r2-review"]
+            self.assertEqual(pending_rec["role"], "review")
+            self.assertEqual(pending_rec["head"], r1_sha)
+            self.assertEqual(pending_rec["tree"], r1_tree)
+            self.assertTrue(pending_rec["started"])
+            self.assertIs(pending_rec["collected_ok"], False)
+
+            r_st_mid = task("status", task_id="T01")
+            self.assertEqual(r_st_mid.returncode, 0, r_st_mid.stdout + r_st_mid.stderr)
+            self.assertRegex(r_st_mid.stdout, r"(?m)^RUN r2-review\b.*\bsource=run\b.*\b未 collect\b")
+        finally:
+            if run_proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(run_proc.pid), "/T", "/F"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                run_proc.wait(timeout=5)
+            for s in (run_proc.stdout, run_proc.stderr):
+                if s is not None:
+                    s.close()
+
+        msg1 = t1_dir / "sq.txt"
+        _write_lf(msg1, "T01: blocked by unfinished run review\n")
+        r_sq_blk = task("squash", "-MessageFile", str(msg1), task_id="T01")
+        self.assertEqual(r_sq_blk.returncode, 1, r_sq_blk.stdout + r_sq_blk.stderr)
+        self.assertIn("GATE_REFUSED", r_sq_blk.stdout)
+        self.assertIn("尚未 collect", r_sq_blk.stdout)
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+
+        # Part B (F4 & F11): collect prints COLLECT_FAILED when readonly check fails, and missing outcome is not success
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+        wt2 = tool_dir / "wt" / "T02"
+        t2_dir = tool_dir / "tasks" / "T02"
+        c2 = t2_dir / "card.md"
+        _write_lf(c2, c2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 70\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1", task_id="T02").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T02").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", task_id="T02").returncode, 0)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** minor\n\nNEEDS_CHANGES"}]}
+            ]}}
+        }))
+
+        # Missing outcome on review collect -> COLLECT_FAILED, collected_ok=False, accept and squash both refuse (F11)
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "nc")], outcome=None)
+        r_no_out = task("collect", "-Name", "r1-review", task_id="T02")
+        self.assertEqual(r_no_out.returncode, 1, r_no_out.stdout + r_no_out.stderr)
+        self.assertIn("COLLECT_FAILED", r_no_out.stdout)
+        self.assertNotIn("COLLECT_OK", r_no_out.stdout)
+        self.assertIn("WORKER_OUTCOME", r_no_out.stdout)
+        st2 = json.loads((t2_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIs(st2["orca"]["runs"]["r1-review"]["collected_ok"], False)
+
+        triage2 = t2_dir / "triage.md"
+        _write_lf(triage2, "- F1: later\n")
+        r_acc_fail = task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02")
+        self.assertEqual(r_acc_fail.returncode, 1, r_acc_fail.stdout + r_acc_fail.stderr)
+        self.assertIn("ACCEPT_REFUSED", r_acc_fail.stdout)
+        msg2 = t2_dir / "sq.txt"
+        _write_lf(msg2, "T02: missing outcome\n")
+        r_sq_no_out = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq_no_out.returncode, 1, r_sq_no_out.stdout + r_sq_no_out.stderr)
+        self.assertIn("GATE_REFUSED", r_sq_no_out.stdout)
+
+        # Even if collected_ok is forged True without outcome=succeeded, shared helper rejects in BOTH accept and squash
+        st2["orca"]["runs"]["r1-review"]["collected_ok"] = True
+        _write_lf(t2_dir / "state.json", json.dumps(st2, indent=2))
+        self.assertEqual(task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02").returncode, 1)
+        self.assertEqual(task("squash", "-MessageFile", str(msg2), task_id="T02").returncode, 1)
+
+        # Re-collect with succeeded & PASS finally unlocks squash
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")], outcome="succeeded")
+        r_ok_final = task("collect", "-Name", "r1-review", task_id="T02")
+        self.assertEqual(r_ok_final.returncode, 0, r_ok_final.stdout + r_ok_final.stderr)
+        self.assertIn("COLLECT_OK", r_ok_final.stdout)
+        self.assertEqual(task("squash", "-MessageFile", str(msg2), task_id="T02").returncode, 0)
 
 
 if __name__ == "__main__":
