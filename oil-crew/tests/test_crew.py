@@ -3506,6 +3506,61 @@ class CrewTests(unittest.TestCase):
         self.assertTrue((skills_dir / "oil-plan" / "templates" / "critique.md").is_file())
         self.assertTrue((skills_dir / "oil-code-review" / "references" / "standard.md").is_file())
 
+    def test_docs_cross_review_standard_single_source(self):
+        skills = SKILL_DIR.parent
+        standard = skills / "oil-code-review" / "references" / "standard.md"
+        standard_text = standard.read_text(encoding="utf-8")
+        self.assertIn("P0–P3 是唯一的级别体系", standard_text)
+        self.assertIn("会破坏数据或用户环境、改了冻结的接口、越界修改", standard_text)
+        self.assertIn("P2、P3 合计最多 8 条（默认值，编排者可以改）", standard_text)
+
+        # 定级只在标准里写一份：分诊和 oil-code-review 都指向它，不复制级别定义
+        triage_text = (REFERENCES_DIR / "triage.md").read_text(encoding="utf-8")
+        self.assertIn("`oil-code-review\\references\\standard.md`", triage_text)
+        self.assertNotIn("会破坏数据或用户环境", triage_text)
+        for rel in ("SKILL.md", "references/review-playbook.md"):
+            text = (skills / "oil-code-review" / rel).read_text(encoding="utf-8")
+            self.assertIn("standard.md", text, rel)
+            self.assertNotIn("会破坏数据或用户环境", text, rel)
+
+        # 现行规则和模板里没有旧的分级标签，不写死平台，不再声称已提供专业规则
+        docs = [SKILL_DIR / "SKILL.md", *sorted(REFERENCES_DIR.glob("*.md")), *sorted(TEMPLATES_DIR.glob("*.md"))]
+        docs += [skills / "oil-code-review" / "SKILL.md"]
+        docs += sorted((skills / "oil-code-review" / "references").glob("*.md"))
+        docs += sorted((skills / "oil-code-review" / "templates").glob("*.md"))
+        for doc in docs:
+            text = doc.read_text(encoding="utf-8")
+            legacy = ("Must" + " Fix", "Should" + " Fix", "只看" + " Windows", "提示词已提供本任务所需的专业规则")
+            for word in legacy:
+                self.assertNotIn(word, text, f"{doc} 里还有 {word}")
+
+        # 首审、复审模板不再自称分级以本提示词为准；两个手工模板的声明写明规则来源
+        for name in ("dev", "fix", "review", "rereview"):
+            self.assertNotIn("分级和报告格式以本提示词为准", (TEMPLATES_DIR / f"{name}.md").read_text(encoding="utf-8"))
+        for rel in ("oil-code-review/templates/arch-review.md", "oil-plan/templates/critique.md"):
+            self.assertIn("规则以本提示词写明的来源为准", (skills / rel).read_text(encoding="utf-8"), rel)
+
+        # 单独深审没有方案和任务卡时，逐条核对按用户给的验收项，再没有就标不适用
+        playbook = (skills / "oil-code-review" / "references" / "review-playbook.md").read_text(encoding="utf-8")
+        self.assertIn("行为和验收：", playbook)
+        self.assertIn("无契约，逐条核对不适用", playbook)
+
+        # 第 5 个方面保留原有的独立判断点
+        for point in ("升级中途失败会不会留下半新半旧的数据", "关闭 TLS 校验", "不安全的反序列化", "版本是否锁定", "文件权限"):
+            self.assertIn(point, standard_text, point)
+
+        # 复审开新会话时改用 review 模板，重新拿到任务卡和规则
+        self.assertIn("复审要开新会话", triage_text)
+        self.assertIn("改用 `review` 模板", triage_text)
+
+        # 两个手工模板的注释用带技能名的路径，并标明属于 oil-crew 编排
+        arch_head = (skills / "oil-code-review" / "templates" / "arch-review.md").read_text(encoding="utf-8").splitlines()[0]
+        self.assertIn("（oil-crew 编排时）", arch_head)
+        self.assertIn("oil-crew\\references\\workflow.md", arch_head)
+        critique_head = (skills / "oil-plan" / "templates" / "critique.md").read_text(encoding="utf-8").splitlines()[0]
+        self.assertIn("（oil-crew 编排时）", critique_head)
+        self.assertIn("oil-crew\\references\\templates.md", critique_head)
+
     def test_status_draft_test_cell_failed_and_multiple_runs(self):
         base = self.make_temp_dir()
         home = base / "home"
