@@ -27,8 +27,8 @@
 
 - **开头：** 范围、卡、过程文件索引和本批全部提交（各卡合并、收尾改动、知识库），恢复上下文时先从这里找文件。
 - **当前：** 约 15 行，原地改写：各卡在哪一步、下一步、在等什么、Orca run、待用户拍板的事。
-- **各轮记录：** 每轮一行，所有卡共用一张表。
-- **收尾：** 验收、合并、清理、找用户的次数、复盘数、沉淀。
+- **各轮记录：** 每轮一行，所有卡共用一张表。用 `accept` 合并的卡，写明接受了哪次审查、剩下哪些条目和理由。
+- **收尾：** 验收、合并、清理、`accept` 记录、找用户的次数、复盘数、沉淀。
 - 原始证据（各卡的 `prompts\`、`logs\`、`checks\`、`state.json` 和 git 提交）照旧留在各卡目录，`status.md` 只索引、不复制。提交号、会话号、开始时间以 `state.json` 和 git 为准，抄进 `status.md` 时照抄，不在第三处再写。
 
 ## 里程碑架构审查
@@ -51,25 +51,34 @@
 ## 任务
 
 ```
-start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
-  →（返修 → check → 完整测试 → snapshot → 复审，最多 3 轮返修，口径见 triage.md）
-  → PASS →（合并前门禁）→（有新模块或新约定时同步 AGENTS.md）→ squash → 快进合并
+start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md）→ snapshot
+  →（test 与 审查 同时开始）→ 两边都结束后 collect 审查 → 分诊
+  →（有要修的：返修 → collect → snapshot →（test 与 复审 同时开始）→ 两边都结束后 collect 复审 → 分诊，最多 3 轮返修，口径见 triage.md）
+  → PASS 或分诊后由主控 accept → squash（核对门禁）→ 快进合并
 ```
 
 | 步骤 | 命令 | 主控要做的 |
 |---|---|---|
-| 开工 | `start`，填好 `card.md`，再 `test -Name base` | 记下基线测试结果。串行时 base 的树就是上一张卡最后一轮测过的树（`squash` 核对过树不变、刚快进合并），可以不另跑，在 `status.md` 记一行理由 |
+| 开工 | `start`，填好 `card.md`；报 `BASE_UNTESTED` 时跑 `test -Name base` | `start` 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md` 记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`） |
 | 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
-| 测试 | `test -Name r1` | 看汇总，也看每项的用时。超时类失败先做 A/B：把失败的文件单独跑。单独跑能过，就是 CPU 争用，重跑门禁，两次结果都写进 `status.md`；不调大超时，也不当回归交返修 |
-| 快照 | `snapshot -Name r1` | |
-| 审查 | `prompt -Template review -Name r1-review`，再 `dispatch -Runner <审查执行器> -Role review -Name r1-review`，唤醒后 `collect` | 首审开新会话，不带 `-Resume` |
-| 分诊 | 写 `fix-r1-items.md` | 按 `triage.md` 处理，不修的理由写进 `status.md` |
-| 返修 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`test`、`snapshot` | |
-| 复审 | `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`，再 `dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`、`collect` | 启动前核对提示词里真的带上了分诊说明 |
-| 门禁 | 项目配置了合并前门禁才跑 | |
-| 同步 | 有新模块或新约定时改 `AGENTS.md`，再 `snapshot -Name agents-md -Force` | 保持原来的换行。Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换。测试数、进度文档等到批末一次改 |
-| 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | 有批次授权就直接合并，没有就先问用户 |
-| 记录 | 从 `status` 的草稿抄一行进 `status.md`、补上「分诊」，再改「当前」 | |
+| 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，再 `snapshot -Name r1 -Force`；否则直接 `snapshot -Name r1` | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容（测试数、本批归档位置）只写进记录文件，批末再改 |
+| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review` | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把两次结果写进 `status.md`，不调大超时，也不当回归交返修 |
+| 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>` | 按 `triage.md` 处理，不修的理由写进 `status.md`。分诊后没有要修的（且无 P0）由主控 `accept`，不为拿一个 `PASS` 回去找审查员；有 P0 时停下交给用户 |
+| 返修与快照 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`snapshot -Name r2`（需同步 `AGENTS.md` 时先改再用 `-Force`） | 返修后有新快照，必须重新用 `prompt` 生成复审提示词；拿旧提示词派会被 `PROMPT_STALE` 拒掉 |
+| 测试与复审 | 先 `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`、`dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`，再把 `test -Name r2` 放后台；两边都结束后 `collect -Name r2-rereview` | 启动前核对提示词里真的带上了分诊说明。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起 |
+| 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | `squash` 自动核对门禁（当前代码树和命令哈希上有干净通过的 `test`，且最晚一次审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`；不满足报 `GATE_REFUSED` 退出，放行输出 `GATE_OK`）。有批次授权就直接合并，没有就先问用户 |
+| 记录 | 从 `status` 的草稿抄一行进 `status.md`、补上「分诊」，再改「当前」 | 用 `accept` 合并的卡，写明接受了哪次审查、剩下哪些条目和理由 |
+
+**并行时的规矩：**
+- `test` 和审查两边都没结束前，主控不改工作树。
+- 测试失败时，审查照常跑完，把测试失败和审查意见合成一份返修清单。
+- 审查异常（没给结论、结论冲突、额度用完）时，在同一快照上重派审查，沿用已有的测试记录；同一快照上重派用原提示词（`dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <原提示词>`，HEAD 没变不会被 `PROMPT_STALE` 拒绝，也能保留原来的比较基线和分诊说明），有新快照时才重新生成提示词。复审带着有效结论、另外建议升级深审时，按 `triage.md` 由主控按风险决定；决定补做才在同一快照上另派，理由记进 `status.md`。
+- 后台跑 `test` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒），避免外层提前打断。
+- 新项目先确认测试不改已跟踪的文件；`test` 结束时的工作树检查每次都会自动核对，有变化会记 `clean=false`、不能用作门禁。
+
+**审查之后的任何改动都当新改动：**
+- 包括主控自己的一两行修复、事后补改 `AGENTS.md`：必须打新快照（主控改动用 `snapshot -Force`）、重新跑 `test`、重新用 `prompt` 生成复审提示词再发一轮复审，因为门禁要求最后一次审查在当前代码树上。
+- 复审范围由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起；快照之后不重新生成提示词直接派审查，会被 `PROMPT_STALE` 拒掉。
 
 没有 Orca 时，表里的 `dispatch` 加 `collect` 换成一条 `run`，按 `tools.md` 的「回退」传参。
 
@@ -95,7 +104,7 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 1. 读批次 `status.md` 的「当前」。
 2. 对还没合并的卡，先跑 `task.ps1 status` 看工作树、各次派发与测试明细；标了「未 collect」的就是还没 `collect`。
 3. `ORCA orchestration run-current` 看当前会话有没有绑定 Orca run；为空就 `run-use --id <run>`（run 号在 `orca.runs` 或派发回执里），见 `orca.md` 的「续接」。
-4. 对没 `collect` 的派发跑 `collect`；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。
+4. 对没 `collect` 的派发跑 `collect`（审查记录等同一快照的 `test` 结束后再 `collect`，开发记录照旧）；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。
 
 - 暂停（额度、等用户决定）时，在「当前」写一行等什么、从什么时候开始；恢复后在收尾的复盘数里记恢复用了多久。
 - 状态对不上（`state.json`、`status.md`、git 三者说法不一）时，以 git 和 `state.json` 为准，先核实再动手。
@@ -136,11 +145,17 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
 
 ## 收尾
 
-- **补全 `status.md` 的收尾段：** 验收结果、清理记录、复盘数，以及固定授权节点（开工、外部动作、批次验收、推送）之外找了用户几次、各为什么。
+- **补全 `status.md` 的收尾段：** 验收结果、清理记录、`accept` 记录（列出本批用 `accept` 合并的审查）、复盘数，以及固定授权节点（开工、外部动作、批次验收、推送）之外找了用户几次、各为什么。
 - **流程自审：** 照收尾段的四行写（效率、职责、质量、人工介入），没有就写「无」，不另开复盘。
-- **批末统一更新：** 项目进度文档；`AGENTS.md` 里随批变化的内容。测试用例数这类每张卡都会变的数字，最好不写进 `AGENTS.md`，写在进度文档里。
-- **归档任务目录：** 项目 `AGENTS.md` 写了归档位置的，清理完工作树和分支后，主控把这一批完成的 `tasks\<任务号>\` 和批次目录原样迁过去，写一份 README（各目录是哪张卡、对应的提交、先读哪份），再把活文档（`AGENTS.md`、进度文档、还在用的总计划、知识库）里指向旧路径的引用改掉。这是收尾的固定一步，不等用户提醒。还在用的总计划留在原处。项目没写归档位置的，过程文件留在 `tasks\`。
-- **沉淀，不等用户提醒：** 把 `status.md` 里记的候选写到该去的地方（SKILL.md 的「规则、证据和状态放哪」）。会影响下次选人的执行表现，写进知识库的模型证据，再看要不要更新 `agents.md` 的选人小结。写完在候选行尾补提交号。
+- **批末改动分两条路：**
+  - **产品改动**（技能规则、模板、配置、程序或测试会读的文档，含 `AGENTS.md` 里没声明为记录的部分）：走收尾卡——`start` → 主控修改 → `snapshot -Force` → `test` 和一次普通审查同时跑 → 两边结束后 `collect` 与分诊 → `squash` → 快进合并。
+  - **只改项目声明的「记录文件」**（声明方式和准入条件见 `setup.md` 的「多 Agent 任务」）：走轻量核验，经「git 安全网」的临时分支提交合并：
+    1. 改动只落在声明的文件或章节里，主控读 diff 确认；
+    2. `git diff --check` 通过；
+    3. 测试数、用时从门禁记录里抄。
+  - 每批都会变的内容（测试数、本批归档位置）只写进记录文件，不写进规则文档（含 `AGENTS.md` 里没声明为记录的部分）。
+- **归档任务目录：** 项目 `AGENTS.md` 写了归档位置的，清理完工作树和分支后，主控把这一批完成的 `tasks\<任务号>\` 和批次目录原样迁过去，写一份 README（各目录是哪张卡、对应的提交、先读哪份），再把记录文件、还在用的总计划、知识库里指向旧路径的引用改掉（若需改到非记录文档，走上面的收尾卡）。这是收尾的固定一步，不等用户提醒。还在用的总计划留在原处。项目没写归档位置的，过程文件留在 `tasks\`。
+- **沉淀，不等用户提醒：** 把 `status.md` 里记的候选写到该去的地方（SKILL.md 的「规则、证据和状态放哪」）；改动落进本技能或产品文档时走上面的收尾卡。会影响下次选人的执行表现，写进知识库的模型证据，再看要不要更新 `agents.md` 的选人小结。写完在候选行尾补提交号。
 
 ## git 安全网
 
@@ -153,4 +168,4 @@ start → 开发 → check → 完整测试 → snapshot → 审查 → 分诊
   3. `git branch -d agent/<任务号>`，`git branch -D agent/<任务号>-wip`。
   4. 把 `-wip` 分支的最后一个提交号写进 `status.md`。
 - 不要直接跑 `git worktree prune`，它会顺手删掉和本任务无关的失效记录。以前留下的旧分支和旧记录，问过用户再处理。
-- 主控直接改 master 上的文档时：先开临时分支提交，再快进合并，最后删掉临时分支。
+- 批末收尾主控直接改 master 上的文档时，只限项目声明的「记录文件」（先过「收尾」的轻量核验）：先开临时分支提交，再快进合并，最后删掉临时分支；产品改动走收尾卡。批次之外的技能小改，照用户全局规则跑技能自带的测试后提交。

@@ -2639,10 +2639,56 @@ class CrewTests(unittest.TestCase):
         wf = (REFERENCES_DIR / "workflow.md").read_text(encoding="utf-8")
         self.assertIn("从 `status` 的草稿抄一行", wf)
         self.assertIn("先跑 `task.ps1 status`", wf)
+        for token in ("BASE_TESTED", "BASE_UNTESTED", "PROMPT_STALE", "GATE_REFUSED", "accept", "收尾卡", "轻量核验"):
+            self.assertIn(token, wf)
+        old_flow = "PASS →（合并前" + "门禁）→（有新模块或新约定时同步 AGENTS.md）"
+        self.assertNotIn(old_flow, wf)
+        # F1 & F4: same-snapshot redispatch reuses original prompt; escalation is not an exception retry
+        self.assertIn("-Role review -Name <新名> -PromptFile <原提示词>", wf)
+        self.assertNotIn("不写进 `AGENTS.md` 等规则文档", wf)
+        self.assertNotIn("结论冲突、升级、额度用完", wf)
+        # F2: dispatch review before starting background test in both task table rows
+        for row_prefix in ("| 测试与审查 |", "| 测试与复审 |"):
+            row = next(ln for ln in wf.splitlines() if ln.startswith(row_prefix))
+            self.assertLess(row.index("dispatch"), row.index("test -Name"), row_prefix)
+        # F3: recovery step 4 waits for same-snapshot test before collecting review
+        rec_step4 = next(ln for ln in wf.splitlines() if ln.startswith("4. 对没 `collect` 的派发"))
+        self.assertIn("test", rec_step4)
+        # F5: AGENTS.md wrap-up card scoped to non-record part consistently in workflow.md & setup.md
+        self.assertIn("`AGENTS.md` 里没声明为记录的", wf)
+
+        orca = (REFERENCES_DIR / "orca.md").read_text(encoding="utf-8")
+        self.assertIn("-PromptFile <原提示词>", orca)
+        self.assertNotIn("重新生成审查提示词（`task.ps1 prompt`），用新 `-Name` 另派一次审查", orca)
+        collect_line = next(ln for ln in orca.splitlines() if ln.startswith("3. **收到 `worker_done`：**"))
+        self.assertIn("先 `prompt`、`dispatch` 审查后把 `test` 放后台", collect_line)
 
         tpl = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8")
         self.assertIn("task.ps1 status", tpl)
         self.assertIn("分诊", tpl)
+        self.assertIn("`accept` 记录", tpl)
+
+        triage = (REFERENCES_DIR / "triage.md").read_text(encoding="utf-8")
+        self.assertIn("accept", triage)
+        self.assertIn("返修改动以外的新发现，除非是 P0，只记录、不影响结论", triage)
+        self.assertNotIn("复审要求升级" + "为深审时", triage)
+
+        setup = (REFERENCES_DIR / "setup.md").read_text(encoding="utf-8")
+        self.assertIn("记录文件：<路径或章节>，或写无", setup)
+        self.assertIn("`AGENTS.md` 里没声明为记录的", setup)
+
+        skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        gate_line = next(ln for ln in skill.splitlines() if ln.startswith("2. **质量门禁：**"))
+        self.assertIn("accept", gate_line)
+        self.assertIn("squash", gate_line)
+        self.assertIn("开发收集和快照时必须过 `check`", gate_line)
+        self.assertIn("测试和审查记录由 `squash` 核对", gate_line)
+        settle_line = next(ln for ln in skill.splitlines() if ln.startswith("- **沉淀：**"))
+        self.assertIn("收尾卡", settle_line)
+
+        old_tested_phrase = "完整测试" + "已通过"
+        for doc in (SKILL_DIR / "SKILL.md", *sorted(REFERENCES_DIR.rglob("*.md")), *sorted(TEMPLATES_DIR.glob("*.md"))):
+            self.assertNotIn(old_tested_phrase, doc.read_text(encoding="utf-8"), str(doc))
 
     def test_parse_run_reads_config_and_flags_model_mismatch(self):
         base = self.make_temp_dir()
@@ -3617,6 +3663,8 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_rev.returncode, 0, r_rev.stdout + r_rev.stderr)
         rev_prompt = (t1_dir / "prompts" / "r1-review.md").read_text(encoding="utf-8")
         self.assertIn("去掉 {{OLD_NAME}}", rev_prompt)
+        self.assertIn("完整测试由主控负责，你不用跑", rev_prompt)
+        self.assertNotIn("完整测试" + "已通过", rev_prompt)
 
         state["snapshots"].append({"name": "r2", "sha": state["head"]})
         _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
@@ -3625,6 +3673,9 @@ class CrewTests(unittest.TestCase):
         rerv_prompt = (t1_dir / "prompts" / "r2-rereview.md").read_text(encoding="utf-8")
         self.assertNotIn("TEST_RENAMED", rerv_prompt)
         self.assertNotRegex(rerv_prompt, r"\{\{[A-Z_]+\}\}")
+        self.assertIn("完整测试由主控负责，你不用跑", rerv_prompt)
+        self.assertNotIn("完整测试" + "已通过", rerv_prompt)
+        self.assertIn("返修改动以外的新发现，除非是 P0，只记录、不影响结论", rerv_prompt)
 
         # 4 prompt validation errors:
         # (a) unknown placeholder in template (isolated temp copy of skill templates)
