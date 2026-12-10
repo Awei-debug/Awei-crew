@@ -4577,153 +4577,143 @@ sys.stdout.flush()
         crew_file = tool_dir / "crew.json"
         card = t1_dir / "card.md"
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
-        _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
+        app = wt / "src" / "app.py"
+        _write_lf(app, "def ok():\n    return 2\n")
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
 
         msg = t1_dir / "squash.txt"
         _write_lf(msg, "T01: gate check\n")
 
-        def assert_gate_refused(expect_substr: str = "") -> str:
+        def assert_gate_refused(reason: str) -> None:
             head_before = _git(wt, ["rev-parse", "HEAD"], env)
-            state_before = json.loads(state_path.read_text(encoding="utf-8"))
+            state_before = state_path.read_bytes()
             r_sq = task("squash", "-MessageFile", str(msg))
             self.assertEqual(r_sq.returncode, 1, r_sq.stdout + r_sq.stderr)
-            self.assertRegex(r_sq.stdout, r"(?m)^GATE_REFUSED ")
-            if expect_substr:
-                self.assertIn(expect_substr, r_sq.stdout)
+            self.assertEqual(
+                [line for line in r_sq.stdout.splitlines() if line.startswith("GATE_REFUSED ")],
+                [f"GATE_REFUSED {reason}"],
+            )
             self.assertNotIn("GATE_OK", r_sq.stdout)
             self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
             self.assertEqual(_git(wt, ["rev-parse", "HEAD"], env), head_before)
             self.assertNotIn("squashed", json.loads(state_path.read_text(encoding="utf-8")))
-            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), state_before)
-            return r_sq.stdout
+            self.assertEqual(state_path.read_bytes(), state_before)
 
-        def pass_review(name: str) -> None:
-            self.assertEqual(task("prompt", "-Template", "review", "-Name", name).returncode, 0)
-            self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", name).returncode, 0)
-            _write_lf(orca_dir / "transcript.json", json.dumps({
-                "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-                    {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
-                ]}}
-            }))
-            _write_inbox(orca_dir, [("worker_done", "ctx_codex", name, "ok")])
-            self.assertEqual(task("collect", "-Name", name).returncode, 0)
-
-        # (1) No test and no review
-        assert_gate_refused()
-
-        # Pass review on r1 so remaining test failures isolate the test gate
-        pass_review("r1-review")
-        assert_gate_refused("测试")
-
-        # (2a) Failed test
-        crew = json.loads(crew_file.read_text(encoding="utf-8"))
-        orig_cmd = crew["test_command"]
-        crew["test_command"] = f'& "{sys.executable}" -c "import sys; sys.exit(1)"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "t_fail").returncode, 1)
-        assert_gate_refused()
-
-        # (2b) Timeout test
-        crew["test_timeout_seconds"] = 2
-        crew["test_command"] = f'& "{sys.executable}" -c "import time; time.sleep(30)"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "t_to").returncode, 1)
-        assert_gate_refused()
-
-        # (11) Legacy test record without tree -> GATE_REFUSED mentions re-running test
-        st = json.loads(state_path.read_text(encoding="utf-8"))
-        st["tests"] = {"legacy_ok": {"passed": True, "result": "passed", "seconds": 1, "summary": "TEST_OK exit=0 wall=1s"}}
-        _write_lf(state_path, json.dumps(st, indent=2))
-        assert_gate_refused("重跑 test")
-
-        # Pass valid test on r1 with orig_cmd
-        crew["test_timeout_seconds"] = 1200
-        crew["test_command"] = orig_cmd
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "t_r1").returncode, 0)
-
-        # (4) test_command changed after passing test -> refused
-        crew["test_command"] = orig_cmd + " # changed"
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        assert_gate_refused()
-        crew["test_command"] = orig_cmd
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-
-        # (10) crew.json python changed (same behavior via junction/copy path) -> refused
-        alt_py = tool_dir.parent / "alt_py_dir" / "python.exe"
-        alt_py.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(sys.executable, alt_py)
-        crew["python"] = str(alt_py)
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        assert_gate_refused()
-        crew["python"] = sys.executable
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-
-        # (3) F3 isolation: New snapshot r2 taken after t_r1 -> update review to PASS on r2 FIRST while keeping ONLY old-tree t_r1 -> refused specifically due to expired test!
-        st_clean = json.loads(state_path.read_text(encoding="utf-8"))
-        st_clean["tests"] = {"t_r1": st_clean["tests"]["t_r1"]}
-        _write_lf(state_path, json.dumps(st_clean, indent=2))
-        _write_lf(wt / "src" / "app.py", "def ok():\n    return 3\n")
-        self.assertEqual(task("snapshot", "-Name", "r2").returncode, 0)
-        pass_review("r2-rev-only-old-test")
-        assert_gate_refused("已过期")
-
-        # (6) F3 isolation: Advance to r3 and pass t_r3, leaving latest review r2-rev-only-old-test on r2 -> refused specifically for old code tree
-        _write_lf(wt / "src" / "app.py", "def ok():\n    return 4\n")
-        self.assertEqual(task("snapshot", "-Name", "r3").returncode, 0)
-        self.assertEqual(task("test", "-Name", "t_r3").returncode, 0)
-        assert_gate_refused("旧代码树")
-
-        # (5) Remove reviews entirely -> no review -> refused
-        st = json.loads(state_path.read_text(encoding="utf-8"))
-        st["orca"]["runs"] = {}
-        _write_lf(state_path, json.dumps(st, indent=2))
-        assert_gate_refused("审查")
-
-        # (7) Review verdict is NEEDS_CHANGES and not accepted -> refused
-        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r2-rev-nc").returncode, 0)
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-nc").returncode, 0)
-        _write_lf(orca_dir / "transcript.json", json.dumps({
-            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** issue\n\nNEEDS_CHANGES"}]}
-            ]}}
-        }))
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "nc", "ok")])
-        self.assertEqual(task("collect", "-Name", "r2-rev-nc").returncode, 0)
-        assert_gate_refused()
-
-        # (9a) Review verdict PASS, but worker outcome=failed -> refused
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-outfail", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-nc.md")).returncode, 0)
+        self.assertEqual(task("test", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        dispatched = json.loads(state_path.read_bytes())["orca"]["runs"]["r1-review"]
         _write_lf(orca_dir / "transcript.json", json.dumps({
             "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
                 {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
             ]}}
         }))
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "fail", "ok")], outcome="failed")
-        self.assertEqual(task("collect", "-Name", "r2-rev-outfail").returncode, 1)
-        assert_gate_refused("收集未成功")
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")])
 
-        # (9b) Review verdict PASS & outcome succeeded, but readonly check failed -> refused + prints COLLECT_FAILED (F4)
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-chkfail", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-nc.md")).returncode, 0)
-        _write_lf(orca_dir / "transcript.json", json.dumps({
-            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
-            ]}}
-        }))
-        _write_lf(wt / "src" / "app.py", "def ok():\n    return 999\n")
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "chkfail", "ok")], outcome="succeeded")
-        r_chkfail_col = task("collect", "-Name", "r2-rev-chkfail")
+        # Exercise the writeback from a real failed readonly check.
+        app_clean = app.read_bytes()
+        _write_lf(app, "def ok():\n    return 999\n")
+        r_chkfail_col = task("collect", "-Name", "r1-review")
         self.assertEqual(r_chkfail_col.returncode, 1)
         self.assertIn("COLLECT_FAILED", r_chkfail_col.stdout)
         self.assertNotIn("COLLECT_OK", r_chkfail_col.stdout)
-        _git(wt, ["checkout", "--", "src/app.py"], env)
-        assert_gate_refused("CHECK_FAILED")
+        app.write_bytes(app_clean)
+        assert_gate_refused("最后一次审查 r1-review 收集未成功（outcome=succeeded check=CHECK_FAILED 1）")
 
-        # Pass a valid review, THEN dispatch a newer uncollected review (8) -> latest is uncollected -> refused
-        pass_review("r2-rev-pass")
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rev-pend", "-PromptFile", str(t1_dir / "prompts" / "r2-rev-pass.md")).returncode, 0)
-        assert_gate_refused("尚未 collect")
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
+        passed_state = state_path.read_bytes()
+        baseline = json.loads(passed_state)
+        passed_test = baseline["tests"]["r1"]
+        passed_review = baseline["orca"]["runs"]["r1-review"]
+        base_head = baseline["base"]
+        base_tree = _git(wt, ["rev-parse", f"{base_head}^{{tree}}"], env)
+        failed_reason = "当前代码树和命令上没有通过的干净测试记录：请重跑 test"
+        expired_reason = "测试记录已过期（代码树或 test_command/python 已变化）：请重跑 test"
+        log = t1_dir / "logs" / "r1.log"
+        passed_log = log.read_bytes()
+        legacy_test = dict(passed_test)
+        del legacy_test["tree"]
+
+        for case, record, log_text, reason in (
+            ("missing_test", None, None, "缺少测试记录：请先运行 task.ps1 test"),
+            ("failed_test", dict(passed_test, passed=False, result="failed",
+                                 summary=f"TEST_FAILED exit=1 wall={passed_test['seconds']}s（日志 {log}）"),
+             "FAILED (failures=1)\n", failed_reason),
+            ("timed_out_test", dict(passed_test, passed=False, result="timeout", seconds=1,
+                                    summary=f"TEST_TIMEOUT wall=1s（日志 {log}）"), "", failed_reason),
+            ("legacy_test", legacy_test, None, "测试记录为旧格式（缺少代码树或命令哈希）：请重跑 test"),
+            ("old_test_tree", dict(passed_test, commit=base_head, tree=base_tree), None, expired_reason),
+        ):
+            with self.subTest(case=case):
+                state = json.loads(passed_state)
+                if record is None:
+                    del state["tests"]["r1"]
+                    log.unlink()
+                else:
+                    state["tests"]["r1"] = record
+                    if log_text is not None:
+                        _write_lf(log, log_text)
+                try:
+                    _write_lf(state_path, json.dumps(state, indent=2))
+                    assert_gate_refused(reason)
+                finally:
+                    log.write_bytes(passed_log)
+
+        review_log = t1_dir / "logs" / "r1-review.md"
+        passed_report = review_log.read_bytes()
+        for case, record, reason in (
+            ("missing_review", None, "缺少 review 审查记录"),
+            ("old_review_tree", dict(passed_review, head=base_head, tree=base_tree),
+             "最后一次审查 r1-review 看的是旧代码树，请对当前 HEAD 重跑审查"),
+            ("unaccepted_review", dict(passed_review, verdict="NEEDS_CHANGES"),
+             "最后一次审查 r1-review 结论为 NEEDS_CHANGES（需要 PASS 或主控 accept）"),
+            ("failed_outcome", dict(passed_review, outcome="failed", collected_ok=False),
+             "最后一次审查 r1-review 收集未成功（outcome=failed check=CHECK_OK）"),
+        ):
+            with self.subTest(case=case):
+                state = json.loads(passed_state)
+                if record is None:
+                    del state["orca"]
+                    review_log.unlink()
+                else:
+                    state["orca"]["runs"]["r1-review"] = record
+                    if record["verdict"] != passed_review["verdict"]:
+                        _write_lf(review_log, record["verdict"] + "\n")
+                try:
+                    _write_lf(state_path, json.dumps(state, indent=2))
+                    assert_gate_refused(reason)
+                finally:
+                    review_log.write_bytes(passed_report)
+
+        with self.subTest(case="latest_review_pending"):
+            state = json.loads(passed_state)
+            latest_started = datetime.fromisoformat(passed_review["started"].replace("Z", "+00:00"))
+            new_dispatch = "ctx_codex_next"
+            state["orca"]["last"]["codex"] = new_dispatch
+            state["orca"]["runs"]["r2-review"] = dict(
+                dispatched, dispatch=new_dispatch, started=(latest_started + timedelta(seconds=1)).isoformat(),
+            )
+            _write_lf(state_path, json.dumps(state, indent=2))
+            assert_gate_refused("最后一次审查 r2-review 尚未 collect")
+
+        state_path.write_bytes(passed_state)
+        original_crew = crew_file.read_bytes()
+        crew = json.loads(original_crew)
+        alt_py = tool_dir.parent / "alt_py_dir" / "python.exe"
+        alt_py.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sys.executable, alt_py)
+        for field, value in (("test_command", crew["test_command"] + " # changed"), ("python", str(alt_py))):
+            with self.subTest(changed_config=field):
+                try:
+                    _write_lf(crew_file, json.dumps(dict(crew, **{field: value}), indent=2))
+                    assert_gate_refused(expired_reason)
+                finally:
+                    crew_file.write_bytes(original_crew)
+
+        r_sq = task("squash", "-MessageFile", str(msg))
+        self.assertEqual(r_sq.returncode, 0, r_sq.stdout + r_sq.stderr)
+        self.assertIn("GATE_OK r1-review PASS", r_sq.stdout)
+        self.assertIn("SQUASHED", r_sq.stdout)
 
     def test_t16_squash_gate_resync_same_snapshot_redispatch_and_run_fallback(self):
         tool_dir, orca_dir, task = self.make_orca_fixture()
@@ -4881,7 +4871,7 @@ sys.stdout.flush()
         fake_delegate = base / "fake-delegate.ps1"
         _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
 
-        # Part A: dispatch path + 5 ACCEPT_REFUSED cases + accept + status + squash GATE_OK ACCEPTED
+        # Part A: dispatch, collect and accept a review, with isolated accept refusals.
         self.assertEqual(task("start", task_id="T01").returncode, 0)
         wt1 = tool_dir / "wt" / "T01"
         t1_dir = tool_dir / "tasks" / "T01"
@@ -4899,65 +4889,70 @@ sys.stdout.flush()
         sibling_triage = tool_dir / "tasks" / "T010" / "sib.md"
         _write_lf(sibling_triage, "sibling prefix\n")
 
-        def assert_accept_refused(*args: str, tid: str = "T01", expect_substr: str = "") -> None:
+        def assert_accept_refused(name: str, items: Path, reason: str, tid: str = "T01") -> None:
             st_p = tool_dir / "tasks" / tid / "state.json"
             before = st_p.read_bytes()
-            r_acc = task("accept", *args, task_id=tid)
+            r_acc = task("accept", "-Name", name, "-Items", str(items), task_id=tid)
             self.assertNotEqual(r_acc.returncode, 0, r_acc.stdout + r_acc.stderr)
-            self.assertRegex(r_acc.stdout, r"(?m)^ACCEPT_REFUSED ")
-            if expect_substr:
-                self.assertIn(expect_substr, r_acc.stdout)
+            self.assertEqual(
+                [line for line in r_acc.stdout.splitlines() if line.startswith("ACCEPT_REFUSED ")],
+                [f"ACCEPT_REFUSED {reason}"],
+            )
             self.assertEqual(st_p.read_bytes(), before)
 
-        # (Refusal 4) Verdict is PASS, not NEEDS_CHANGES
-        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r0-pass", task_id="T01").returncode, 0)
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r0-pass", task_id="T01").returncode, 0)
-        _write_lf(orca_dir / "transcript.json", json.dumps({
-            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "PASS"}]}
-            ]}}
-        }))
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r0p", "ok")])
-        self.assertEqual(task("collect", "-Name", "r0-pass", task_id="T01").returncode, 0)
-        assert_accept_refused("-Name", "r0-pass", "-Items", str(triage1), expect_substr="NEEDS_CHANGES")
+        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+        pending_state = state1.read_bytes()
 
-        # (Refusal 1, F3 isolation) Cleanly collected NEEDS_CHANGES review r0-review, followed by a newer dispatch r1-review -> refusing r0-review MUST be ONLY because it is not the latest review!
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r0-review", "-PromptFile", str(t1_dir / "prompts" / "r0-pass.md"), task_id="T01").returncode, 0)
-        _write_lf(orca_dir / "transcript.json", json.dumps({
-            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
-                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** old nc\n\nNEEDS_CHANGES"}]}
-            ]}}
-        }))
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r0", "nc")])
-        self.assertEqual(task("collect", "-Name", "r0-review", task_id="T01").returncode, 0)
-
-        # New uncollected review r1-review supersedes r0-review
-        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review", "-PromptFile", str(t1_dir / "prompts" / "r0-pass.md"), task_id="T01").returncode, 0)
-        # (Refusal 1) Older collected NEEDS_CHANGES review r0-review is refused specifically for not being latest
-        assert_accept_refused("-Name", "r0-review", "-Items", str(triage1), expect_substr="不是派发时间最晚的那次审查")
-        # (Refusal 3a) Latest review r1-review not collected yet
-        assert_accept_refused("-Name", "r1-review", "-Items", str(triage1))
-
-        # (Refusal 3b) Collect failed (outcome=failed even with NEEDS_CHANGES)
         _write_lf(orca_dir / "transcript.json", json.dumps({
             "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
                 {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "**F1** minor\n\nNEEDS_CHANGES"}]}
             ]}}
         }))
-        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "fail")], outcome="failed")
-        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T01").returncode, 1)
-        assert_accept_refused("-Name", "r1-review", "-Items", str(triage1))
-
-        # Collect cleanly with NEEDS_CHANGES
         _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "ok")], outcome="succeeded")
-        self.assertEqual(task("collect", "-Name", "r1-review", task_id="T01").returncode, 0)
+        self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
+        collected_state = state1.read_bytes()
+        collected_review = json.loads(collected_state)["orca"]["runs"]["r1-review"]
+        review_log = t1_dir / "logs" / "r1-review.md"
+        collected_report = review_log.read_bytes()
 
-        # (Refusal 5) Missing triage file, outside task dir, sibling prefix T010
-        assert_accept_refused("-Name", "r1-review", "-Items", str(t1_dir / "missing.md"))
-        assert_accept_refused("-Name", "r1-review", "-Items", str(outside_triage))
-        assert_accept_refused("-Name", "r1-review", "-Items", str(sibling_triage))
+        for case, record, reason in (
+            ("pass_verdict", dict(collected_review, verdict="PASS"),
+             "审查 r1-review 结论为 PASS（需要 NEEDS_CHANGES）"),
+            ("failed_outcome", dict(collected_review, outcome="failed", collected_ok=False),
+             "最后一次审查 r1-review 收集未成功（outcome=failed check=CHECK_OK）"),
+        ):
+            with self.subTest(case=case):
+                state = json.loads(collected_state)
+                state["orca"]["runs"]["r1-review"] = record
+                _write_lf(state1, json.dumps(state, indent=2))
+                _write_lf(review_log, record["verdict"] + "\n")
+                assert_accept_refused("r1-review", triage1, reason)
 
-        # Succeeds when all conditions hold (pass relative path from base? No, pass relative/abs inside T01)
+        with self.subTest(case="pending_review"):
+            state1.write_bytes(pending_state)
+            review_log.unlink()
+            assert_accept_refused("r1-review", triage1, "最后一次审查 r1-review 尚未 collect")
+        review_log.write_bytes(collected_report)
+
+        # Both reviews qualify for acceptance on their own. Only the requested review is older.
+        latest_started = datetime.fromisoformat(collected_review["started"].replace("Z", "+00:00"))
+        state = json.loads(collected_state)
+        state["orca"]["runs"]["r0-review"] = dict(
+            collected_review, dispatch="ctx_codex_old", started=(latest_started - timedelta(seconds=1)).isoformat(),
+        )
+        _write_lf(state1, json.dumps(state, indent=2))
+        _write_lf(t1_dir / "logs" / "r0-review.md", collected_report.decode("utf-8"))
+        assert_accept_refused("r0-review", triage1, "r0-review 不是派发时间最晚的那次审查（最晚是 r1-review）")
+        state1.write_bytes(collected_state)
+        (t1_dir / "logs" / "r0-review.md").unlink()
+
+        missing_triage = t1_dir / "missing.md"
+        assert_accept_refused("r1-review", missing_triage, f"分诊文件不存在：{missing_triage}")
+        for items in (outside_triage, sibling_triage):
+            with self.subTest(items=items):
+                assert_accept_refused("r1-review", items, f"分诊文件必须在本任务目录 {t1_dir} 内：{items}")
+
         r_acc_ok = task("accept", "-Name", "r1-review", "-Items", str(triage1), task_id="T01")
         self.assertEqual(r_acc_ok.returncode, 0, r_acc_ok.stdout + r_acc_ok.stderr)
         self.assertIn("ACCEPTED r1-review", r_acc_ok.stdout)
@@ -4976,47 +4971,45 @@ sys.stdout.flush()
         self.assertIn("GATE_OK r1-review ACCEPTED r1-triage.md", r_sq1.stdout)
         self.assertIn("SQUASHED", r_sq1.stdout)
 
-        # Part B: run fallback path accept + (Refusal 2) wrong tree + post-accept new snapshot blocks squash
+        # Part B: keep a real fallback review and read an older-tree variant of that record.
         self.assertEqual(task("start", task_id="T02").returncode, 0)
         wt2 = tool_dir / "wt" / "T02"
         t2_dir = tool_dir / "tasks" / "T02"
+        state2 = t2_dir / "state.json"
         c2 = t2_dir / "card.md"
         _write_lf(c2, c2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
-        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 31\n")
-        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T02").returncode, 0)
-        self.assertEqual(task("test", "-Name", "r1", task_id="T02").returncode, 0)
-        self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review", task_id="T02").returncode, 0)
-        self.assertEqual(
-            task("run", "-Runner", "codex", "-Name", "r1-review", "-Delegate", str(fake_delegate), task_id="T02",
-                 extra_env={"FAKE_DELEGATE_ACTION": "codex_r1"}).returncode,
-            0,
-        )
-        triage2 = t2_dir / "checks" / "r1-triage.md"
-        _write_lf(triage2, "- F1: accepted\n")
-        self.assertEqual(task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02").returncode, 0)
-        r_st2 = task("status", task_id="T02")
-        self.assertIn("门禁：可合并（主控接受 r1-review）", r_st2.stdout)
-
-        # Taking a new snapshot invalidates the accepted review in BOTH squash AND subsequent accept on r1-review (Refusal 2)
         _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 32\n")
         self.assertEqual(task("snapshot", "-Name", "r2", task_id="T02").returncode, 0)
-        self.assertEqual(task("test", "-Name", "r2", task_id="T02").returncode, 0)
-        msg2 = t2_dir / "sq.txt"
-        _write_lf(msg2, "T02: after snapshot\n")
-        r_sq2_refused = task("squash", "-MessageFile", str(msg2), task_id="T02")
-        self.assertEqual(r_sq2_refused.returncode, 1)
-        self.assertIn("GATE_REFUSED", r_sq2_refused.stdout)
-        self.assertEqual(_git(repo, ["branch", "--list", "agent/T02-wip"], env), "")
-        assert_accept_refused("-Name", "r1-review", "-Items", str(triage2), tid="T02")
-
-        # Retest is still valid on r2; fresh NEEDS_CHANGES review + accept on r2 succeeds
+        self._seed_gate_passed(tool_dir, "T02", env=env, test_name="r2", seed_review=False)
         self.assertEqual(task("prompt", "-Template", "review", "-Name", "r2-review", task_id="T02").returncode, 0)
         self.assertEqual(
             task("run", "-Runner", "codex", "-Name", "r2-review", "-Delegate", str(fake_delegate), task_id="T02",
                  extra_env={"FAKE_DELEGATE_ACTION": "codex_r1"}).returncode,
             0,
         )
+        triage2 = t2_dir / "checks" / "r1-triage.md"
+        _write_lf(triage2, "- F1: accepted\n")
         self.assertEqual(task("accept", "-Name", "r2-review", "-Items", str(triage2), task_id="T02").returncode, 0)
+        r_st2 = task("status", task_id="T02")
+        self.assertEqual(r_st2.returncode, 0, r_st2.stdout + r_st2.stderr)
+        self.assertIn("门禁：可合并（主控接受 r2-review）", r_st2.stdout)
+
+        accepted_state = state2.read_bytes()
+        state = json.loads(accepted_state)
+        base_head = state["base"]
+        base_tree = _git(wt2, ["rev-parse", f"{base_head}^{{tree}}"], env)
+        state["runs"]["r2-review"].update(head=base_head, tree=base_tree)
+        _write_lf(state2, json.dumps(state, indent=2))
+        msg2 = t2_dir / "sq.txt"
+        _write_lf(msg2, "T02: after snapshot\n")
+        stale_reason = "最后一次审查 r2-review 看的是旧代码树，请对当前 HEAD 重跑审查"
+        r_sq2_refused = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq2_refused.returncode, 1)
+        self.assertIn(f"GATE_REFUSED {stale_reason}", r_sq2_refused.stdout.splitlines())
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T02-wip"], env), "")
+        assert_accept_refused("r2-review", triage2, stale_reason, tid="T02")
+
+        state2.write_bytes(accepted_state)
         r_sq2_ok = task("squash", "-MessageFile", str(msg2), task_id="T02")
         self.assertEqual(r_sq2_ok.returncode, 0, r_sq2_ok.stdout + r_sq2_ok.stderr)
         self.assertIn("GATE_OK r2-review ACCEPTED checks/r1-triage.md", r_sq2_ok.stdout)
@@ -5032,42 +5025,41 @@ sys.stdout.flush()
         _write_lf(fake_delegate, FAKE_DELEGATE_PS1)
 
         # (Acceptance 9) Baseline test sharing across tasks
-        r_s1 = task("start", task_id="T01")
-        self.assertEqual(r_s1.returncode, 0, r_s1.stdout + r_s1.stderr)
-        self.assertIn("BASE_UNTESTED", r_s1.stdout)
+        def assert_base_untested(task_id: str) -> None:
+            result = task("start", task_id=task_id)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("BASE_UNTESTED", result.stdout.splitlines())
 
-        # Dirty post-test in T01 does NOT count as BASE_TESTED for T02
-        wt1 = tool_dir / "wt" / "T01"
-        orig_cmd = crew["test_command"]
-        dirty_py = tool_dir / "tasks" / "T01" / "mkdirty.py"
-        _write_lf(dirty_py, "import pathlib; pathlib.Path('dirty.txt').write_text('x')\n")
-        crew["test_command"] = f'& "{sys.executable}" "{dirty_py}"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "dirty_base", task_id="T01").returncode, 0)
-        (wt1 / "dirty.txt").unlink()
-        crew["test_command"] = orig_cmd
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertIn("BASE_UNTESTED", task("start", task_id="T02").stdout)
+        assert_base_untested("T01")
+        self.assertEqual(task("test", "-Name", "clean_base", task_id="T01").returncode, 0)
+        baseline_state = tool_dir / "tasks" / "T01" / "state.json"
+        clean_state = baseline_state.read_bytes()
+        dirty_state = json.loads(clean_state)
+        # Only the recorded post-test cleanliness differs. Keep the tree and command hash current.
+        dirty_state["tests"]["clean_base"].update(clean=False, dirty_files=["dirty.txt"])
+        _write_lf(baseline_state, json.dumps(dirty_state, indent=2))
+        assert_base_untested("T02")
 
         # Clean pass on T01 baseline -> T03 gets BASE_TESTED T01/clean_base
-        self.assertEqual(task("test", "-Name", "clean_base", task_id="T01").returncode, 0)
+        baseline_state.write_bytes(clean_state)
         r_s3 = task("start", task_id="T03")
         self.assertEqual(r_s3.returncode, 0, r_s3.stdout + r_s3.stderr)
-        self.assertIn("BASE_TESTED T01/clean_base", r_s3.stdout)
+        self.assertIn("BASE_TESTED T01/clean_base", r_s3.stdout.splitlines())
 
         # Changing crew.json python only -> T04 gets BASE_UNTESTED
+        orig_cmd = crew["test_command"]
         alt_py = base / "alt_py" / "python.exe"
         alt_py.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(sys.executable, alt_py)
         crew["python"] = str(alt_py)
         _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertIn("BASE_UNTESTED", task("start", task_id="T04").stdout)
+        assert_base_untested("T04")
 
         # Restore python, change test_command -> T05 gets BASE_UNTESTED
         crew["python"] = sys.executable
         crew["test_command"] = orig_cmd + " # changed"
         _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertIn("BASE_UNTESTED", task("start", task_id="T05").stdout)
+        assert_base_untested("T05")
 
         # Restore test_command, advance master tree -> T06 gets BASE_UNTESTED
         crew["test_command"] = orig_cmd
@@ -5075,7 +5067,7 @@ sys.stdout.flush()
         _write_lf(repo / "README.md", "new base tree\n")
         _git(repo, ["add", "README.md"], env)
         _git(repo, ["commit", "-m", "advance base"], env)
-        self.assertIn("BASE_UNTESTED", task("start", task_id="T06").stdout)
+        assert_base_untested("T06")
 
         # (Acceptance 10 & 11) PROMPT_STALE + {{PREV}} points to latest review dispatch HEAD (use T06 on latest master)
         wt6 = tool_dir / "wt" / "T06"
@@ -5140,18 +5132,21 @@ sys.stdout.flush()
         card = t1_dir / "card.md"
         _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
 
-        # Spawn a real killed task.ps1 test -> leaves result="running" with dead PID -> 未完成
+        # A real running record supplies the baseline for the PID variants.
         flag_started = tool_dir / "kill_mid_started.flag"
         crew = json.loads(crew_file.read_text(encoding="utf-8"))
         crew["test_command"] = (
+            "if ($env:T16_STATUS_WAIT -eq '1') { "
             f'& "{sys.executable}" -c "import time; from pathlib import Path; '
             f'Path({str(flag_started)!r}).write_text(\'ok\'); time.sleep(30)"'
+            ' } else { & "{{PYTHON}}" -X utf8 -m unittest discover -s tests }'
         )
         _write_lf(crew_file, json.dumps(crew, indent=2))
+        pid_states = {"fake_dead": "未完成", "fake_reused": "未完成", "live_without_start_time": "运行中"}
         mid_proc = subprocess.Popen(
             ["pwsh", "-NoProfile", "-File", str(TASK_PS1), "test", "-Task", "T01", "-Name", "killed_mid", "-Root", str(tool_dir)],
             cwd=str(tool_dir),
-            env=env,
+            env=dict(env, T16_STATUS_WAIT="1"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -5162,10 +5157,22 @@ sys.stdout.flush()
                 if time.monotonic() > deadline:
                     self.fail("killed_mid did not start")
                 time.sleep(0.02)
-            # While mid_proc is genuinely running, status reports 运行中!
+            state = json.loads(state_path.read_bytes())
+            running = state["tests"]["killed_mid"]
+            live_without_start_time = dict(running)
+            del live_without_start_time["pid_started"]
+            state["tests"].update(
+                fake_dead=dict(running, pid=99999999),
+                fake_reused=dict(running, pid_started="2020-01-01T00:00:00Z"),
+                live_without_start_time=live_without_start_time,
+            )
+            _write_lf(state_path, json.dumps(state, indent=2))
             r_live = task("status")
             self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
             self.assertRegex(r_live.stdout, r"(?m)^TEST killed_mid\b.*\bstate=运行中\b")
+            for name, expected in pid_states.items():
+                with self.subTest(test_entry=name):
+                    self.assertRegex(r_live.stdout, rf"(?m)^TEST {name}\b.*\bstate={expected}\b")
         finally:
             if mid_proc.poll() is None:
                 mid_proc.kill()
@@ -5174,88 +5181,53 @@ sys.stdout.flush()
                 if s is not None:
                     s.close()
 
-        # Run old_snap passing test on base, then advance to r1 so old_snap becomes 已过期
-        crew["test_command"] = f'& "{sys.executable}" -c "print(\'ok\')"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "old_tree_test").returncode, 0)
-
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 50\n")
         self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self.assertEqual(task("test", "-Name", "cur_pass", extra_env={"T16_STATUS_WAIT": "0"}).returncode, 0)
 
-        # Current-tree hash-expired test: run with cmd_a, then change test_command to cmd_b
-        crew["test_command"] = f'& "{sys.executable}" -c "print(\'cmd_a\')"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "old_hash_test").returncode, 0)
-
-        # Timeout test on current cmd
-        crew["test_timeout_seconds"] = 1
-        crew["test_command"] = f'& "{sys.executable}" -c "import time; time.sleep(20)"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "cur_to").returncode, 1)
-
-        # Failed test on current cmd
-        crew["test_timeout_seconds"] = 1200
-        crew["test_command"] = f'& "{sys.executable}" -c "import sys; sys.exit(1)"'
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "cur_fail").returncode, 1)
-
-        # Passing test on current cmd (also set earlier tests to current hash? No, cur_to/cur_fail match if we update or run final cmd)
-        # Keep cur_fail & cur_to matching final cmd by passing a flag or env? Use python snippet that inspects env!
-        crew["test_command"] = (
-            f'& "{sys.executable}" -c "import os, sys, time; '
-            "m = os.environ.get('T16_MODE', 'pass'); "
-            "sys.exit(1) if m == 'fail' else (time.sleep(20) if m == 'to' else print('ok'))\""
+        state = json.loads(state_path.read_bytes())
+        tests = state["tests"]
+        for name in pid_states:
+            del tests[name]
+        passed = tests["cur_pass"]
+        killed = tests["killed_mid"]
+        expected_hash = hashlib.sha256(f"{crew['test_command']}\0{crew['python']}".encode("utf-8")).hexdigest()
+        old_hash = hashlib.sha256(f"{crew['test_command']} # previous\0{crew['python']}".encode("utf-8")).hexdigest()
+        fail_log = t1_dir / "logs" / "cur_fail_same.log"
+        timeout_log = t1_dir / "logs" / "cur_to_same.log"
+        _write_lf(fail_log, "FAILED (failures=1)\n")
+        _write_lf(timeout_log, "")
+        tests.update(
+            cur_fail_same=dict(passed, passed=False, result="failed",
+                               summary=f"TEST_FAILED exit=1 wall={passed['seconds']}s（日志 {fail_log}）"),
+            cur_to_same=dict(passed, passed=False, result="timeout", seconds=1,
+                             summary=f"TEST_TIMEOUT wall=1s（日志 {timeout_log}）"),
+            old_tree_test=dict(passed, commit=killed["commit"], tree=killed["tree"]),
+            old_hash_test=dict(passed, command_hash=old_hash),
+            legacy_entry={key: passed[key] for key in ("passed", "seconds", "summary")},
         )
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "cur_pass").returncode, 0)
-        self.assertEqual(task("test", "-Name", "cur_fail_same", extra_env={"T16_MODE": "fail"}).returncode, 1)
-        crew["test_timeout_seconds"] = 1
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-        self.assertEqual(task("test", "-Name", "cur_to_same", extra_env={"T16_MODE": "to"}).returncode, 1)
-        crew["test_timeout_seconds"] = 1200
-        _write_lf(crew_file, json.dumps(crew, indent=2))
-
-        # Add a live running sleeper PID + dead PID + mismatched start-time on current PID + legacy record
-        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait(timeout=5)) if sleeper.poll() is None else None)
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        cur_tree = _git(wt, ["rev-parse", "HEAD^{tree}"], env)
-        expected_hash = hashlib.sha256(f"{crew['test_command']}\0{sys.executable}".encode("utf-8")).hexdigest()
-        state["tests"]["fake_dead"] = {
-            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
-            "command_hash": expected_hash, "pid": 99999999, "pid_started": "2020-01-01T00:00:00Z",
-        }
-        state["tests"]["fake_reused"] = {
-            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
-            "command_hash": expected_hash, "pid": sleeper.pid, "pid_started": "2020-01-01T00:00:00Z",
-        }
-        state["tests"]["live_sleeper"] = {
-            "passed": False, "result": "running", "commit": state["head"], "tree": cur_tree,
-            "command_hash": expected_hash, "pid": sleeper.pid,
-        }
-        state["tests"]["legacy_entry"] = {"passed": True, "seconds": 1, "summary": "TEST_OK exit=0 wall=1s"}
         _write_lf(state_path, json.dumps(state, indent=2))
 
         r_st = task("status")
         self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
         st_lines = r_st.stdout.splitlines()
         t_map = {ln.split()[1]: ln for ln in st_lines if ln.startswith("TEST ")}
-        self.assertIn("state=未完成", t_map["killed_mid"])
-        self.assertIn("state=未完成", t_map["fake_dead"])
-        self.assertIn("state=未完成", t_map["fake_reused"])
-        self.assertIn("state=运行中", t_map["live_sleeper"])
-        self.assertIn("state=通过", t_map["cur_pass"])
-        self.assertIn("state=失败", t_map["cur_fail_same"])
-        self.assertIn("state=超时", t_map["cur_to_same"])
-        self.assertIn("state=已过期", t_map["old_tree_test"])
-        self.assertIn("state=已过期", t_map["old_hash_test"])
-        self.assertIn("state=旧格式", t_map["legacy_entry"])
+        for name, expected in (
+            ("killed_mid", "未完成"),
+            ("cur_pass", "通过"),
+            ("cur_fail_same", "失败"),
+            ("cur_to_same", "超时"),
+            ("old_tree_test", "已过期"),
+            ("old_hash_test", "已过期"),
+            ("legacy_entry", "旧格式"),
+        ):
+            with self.subTest(test_entry=name):
+                self.assertIn(f"state={expected} |", t_map[name])
 
         gate_line = next(ln for ln in st_lines if ln.startswith("门禁："))
-        self.assertIn("门禁：不可合并（", gate_line)
-        self.assertIn(expected_hash[:12], gate_line)
+        self.assertEqual(gate_line, f"门禁：不可合并（缺少 review 审查记录） | 命令哈希={expected_hash[:12]}")
 
-        # Clean up non-running reviews/tests, add PASS review -> 门禁：可合并（审查通过 r1-review）
+        # A real PASS review makes the same test history mergeable.
         self.assertEqual(task("prompt", "-Template", "review", "-Name", "r1-review").returncode, 0)
         self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
         _write_lf(orca_dir / "transcript.json", json.dumps({
@@ -5267,9 +5239,9 @@ sys.stdout.flush()
         self.assertEqual(task("collect", "-Name", "r1-review").returncode, 0)
 
         r_st_ok = task("status")
+        self.assertEqual(r_st_ok.returncode, 0, r_st_ok.stdout + r_st_ok.stderr)
         gate_ok_line = next(ln for ln in r_st_ok.stdout.splitlines() if ln.startswith("门禁："))
-        self.assertIn("门禁：可合并（审查通过 r1-review）", gate_ok_line)
-        self.assertIn(expected_hash[:12], gate_ok_line)
+        self.assertEqual(gate_ok_line, f"门禁：可合并（审查通过 r1-review） | 命令哈希={expected_hash[:12]}")
 
     def test_t16_run_pending_record_and_collect_consistency_f2_f4(self):
         tool_dir, orca_dir, task = self.make_orca_fixture()
