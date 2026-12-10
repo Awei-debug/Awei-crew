@@ -12,7 +12,7 @@
 | `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符；`{{PREV}}` 改用最近一次有效审查（按派发时间，跳过缺少或无法解析 `started` 的记录）派发时的 `HEAD`，没有有效审查记录时才退回倒数第二个快照（或 `base`） |
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里 `sessions[执行器]`；审查时核对提示词含当前完整 `HEAD`（缺则报 `PROMPT_STALE`）；启动 delegate 前先在 `runs.<名>` 记下待收集记录（`runner`、`role`、`head`、`tree`、`started`、`collected_ok=false`），跑完自动 `check` 并写回 `ended`、`seconds`、`collected_ok`、`check` 与 `verdict` |
 | `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。最终模型不能为空（缺固定配置且未传 `-Model`，或来源记录模型为空时拒绝），审查时核对提示词含当前完整 `HEAD`（缺则报 `PROMPT_STALE`），派发记进 `state.json` 的 `orca.runs.<名>`（含派发时的 `head` 与 `tree`），回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
-| `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。结果（`ended`、`seconds`、`outcome`、审查的 `verdict`、`check`、`collected_ok`）写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回 |
+| `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`（codex 审查遇到 transcript 与 `worker_done` 结论冲突时两份原文分别存进 `logs\<名>.transcript.md` 和 `logs\<名>.worker_done.md`、`collected_ok=false`；transcript 遇到 `source_changed` 自动从头重读一次，选中的最后一段被截断时改用 `worker_done`）。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。结果（`ended`、`seconds`、`outcome`、审查的 `verdict`、`check`、`collected_ok`）写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回 |
 | `check` | 检查本轮的改动，见下 |
 | `accept` | 记下主控对最晚一次 `NEEDS_CHANGES` 审查的接受：`accept -Name <审查名> -Items <分诊文件>`；要求所有审查记录的 `started` 均可解析、派发代码树等于当前 `HEAD` 的树、已收集成功、分诊文件存在且在本任务目录内，写入接受时间与相对任务目录的分诊文件路径并输出 `ACCEPTED <审查名>`（不满足输出 `ACCEPT_REFUSED <原因>` 退出码 1） |
 | `test` | 要求工作树干净且 `HEAD` 在最后快照上（否则拒绝且不写记录），先写入 `result="running"`（含进程号、启动时间、`commit`、`tree`、`command_hash`），在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时，超过 `test_timeout_seconds` 则结束本次启动的整棵进程树并报 `TEST_TIMEOUT`，结束时复查工作树和 `HEAD`（有变化记 `clean=false` 与 `dirty_files`，不能用作门禁）并写回 `state.json` 的 `tests[<名>]` |
@@ -44,6 +44,7 @@
 | `GATE_REFUSED` | `squash` 合并门禁未通过（缺当前代码树和命令哈希上干净通过的 `test`，存在缺少或无法解析 `started` 的审查记录，或最晚派发的 `review` 未收集成功/不是当前树/结论既非 `PASS` 也未被 `accept` 接受；旧格式记录提示重跑 `test`，审查记录缺/坏 `started` 时在 `state.json` 补上 `started` 再重跑）；不建 `-wip` 分支并退出码 1 |
 | `GATE_OK` | `squash` 合并门禁放行时在 `SQUASHED` 前输出：`GATE_OK <审查名> PASS` 或 `GATE_OK <审查名> ACCEPTED <分诊文件>` |
 | `ACCEPTED` / `ACCEPT_REFUSED` | `accept -Name <审查名> -Items <分诊文件>` 核对所有审查记录均含可解析 `started`、最晚审查、`HEAD` 代码树、收集成功、`NEEDS_CHANGES` 与任务目录内分诊文件存在；通过写接受时间与相对路径并输出 `ACCEPTED <审查名>`，不满足输出 `ACCEPT_REFUSED <原因>` 不写记录并退出码 1（若因审查记录缺或无法解析 `started` 被拒，在 `state.json` 补上 `started` 再重跑） |
+| `REVIEW_VERDICT_CONFLICT` | codex 审查的 transcript 最后一段与 `worker_done` 正文各有合法结论且相互冲突；两份原文存进 `logs\<名>.transcript.md` 和 `logs\<名>.worker_done.md` 并输出路径与两边结论，`collected_ok=false`、清除旧 `verdict` 并退出码 1（恢复见 `orca.md`） |
 
 ## 项目配置（`crew.json`）
 

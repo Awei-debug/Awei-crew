@@ -11,7 +11,8 @@
 #             用 Orca 派发（代替 run）：首次 worker-start 用按次参数或配置固定值（固定强度转小写），最终模型为空时拒绝；
 #             续接核对角色、模型和强度后用 send。跨卡开发续接自动加工作树说明。派发记录写进 state.json，回执存 logs\<名>.dispatch.json
 #   collect   -Name <名> [-Orca <命令>]
-#             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文，codex 取 transcript 最后一段和 worker_done 正文里较长的），
+#             收到 worker_done 后运行：报告原文存进 logs\<名>.md（agy 取 worker_done 正文；codex 的 dev 角色取 transcript 最后一段和 worker_done 正文里较长的，
+#             review 角色会防截断、判双边结论冲突并遇到 source_changed 时自动重读，细节见 references/orca.md），
 #             review 角色读审查结论并用 -ReadOnly 自动 check，dev 角色核对工作树并按任务卡范围 check；结果写回 state.json 的 orca.runs
 #   check     -Name <名> [-ReadOnly]
 #             主分支没动；HEAD 在最近的快照上；改动都在任务卡 allow 代码块列的文件里；没删文件；
@@ -494,6 +495,67 @@ function Invoke-Orca([string[]]$OrcaArgs) {
 function Get-OrcaError($Reply) {
     if ($Reply.Json -is [hashtable] -and $Reply.Json.error) { "$($Reply.Json.error.code): $($Reply.Json.error.message)" }
     else { "退出码 $($Reply.Code)：$($Reply.Text)" }
+}
+
+function Test-OrcaSourceChanged($Reply) {
+    $Reply.Json -is [System.Collections.IDictionary] -and
+        $Reply.Json.Contains('error') -and
+        $Reply.Json['error'] -is [System.Collections.IDictionary] -and
+        ([string]$Reply.Json['error']['code']) -eq 'source_changed'
+}
+
+function Read-OrcaTranscriptMessages([string]$DispatchId) {
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $msgs = [System.Collections.Generic.List[object]]::new()
+        $cursor = ''
+        $retry = $false
+        for ($i = 0; $i -lt 50; $i++) {
+            $rArgs = @('orchestration', 'worker-read', '--dispatch', $DispatchId, '--source', 'transcript', '--limit', '200', '--json')
+            if ($cursor) { $rArgs += @('--cursor', $cursor) }
+            $wr = Invoke-Orca $rArgs
+            if ($wr.Code -ne 0 -or -not ($wr.Json -is [hashtable] -and $wr.Json.ok)) {
+                if ($attempt -eq 0 -and (Test-OrcaSourceChanged $wr)) {
+                    $retry = $true
+                    break
+                }
+                throw "读不了 transcript：$(Get-OrcaError $wr)"
+            }
+            $tr = $wr.Json.result.transcript
+            $page = @($tr.messages | Where-Object { $_ })
+            foreach ($m in $page) { $msgs.Add($m) }
+            $cursor = [string]$tr.nextCursor
+            if (-not $cursor -or $page.Count -eq 0) { break }
+        }
+        if (-not $retry) { return @($msgs) }
+    }
+}
+
+function Get-ReviewVerdict([string]$Text) {
+    if (-not $Text) { return '' }
+    $lastLine = @($Text -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
+    if ($lastLine -match '^\W*(PASS|NEEDS_CHANGES)\W*$') { return $Matches[1] }
+    ''
+}
+
+function Test-TranscriptTextTruncated([string]$Text) {
+    if (-not $Text) { return $false }
+    $Text.TrimEnd().EndsWith("$([char]0x2026) (truncated)", [StringComparison]::Ordinal)
+}
+
+function Select-LongerCodexReport(
+    [string]$TranscriptText,
+    [string]$Body,
+    [System.Collections.Generic.List[string]]$Notes
+) {
+    if (-not $TranscriptText) {
+        $Notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的正文')
+        return $Body
+    }
+    if ($Body.Length -gt $TranscriptText.Length) {
+        $Notes.Add('NOTE worker_done 正文比 transcript 最后一段长，存的是 worker_done 的正文')
+        return $Body
+    }
+    $TranscriptText
 }
 
 function Get-MessagePayload($Message) {
@@ -1397,21 +1459,14 @@ try {
         $outcome = [string]$payload.outcome
         $notes = [System.Collections.Generic.List[string]]::new()
         $report = ''
+        $verdictConflict = $false
+        $transcriptPath = Join-Path $dir "logs\$Name.transcript.md"
+        $workerDonePath = Join-Path $dir "logs\$Name.worker_done.md"
+        $reportPath = Join-Path $dir "logs\$Name.md"
+        $ok = $true
         if ($rnr -eq 'codex') {
             # codex 的 worker_done 只是摘要，完整报告是 transcript 里最后一段 assistant 文本
-            $msgs = [System.Collections.Generic.List[object]]::new()
-            $cursor = ''
-            for ($i = 0; $i -lt 50; $i++) {
-                $rArgs = @('orchestration', 'worker-read', '--dispatch', $id, '--source', 'transcript', '--limit', '200', '--json')
-                if ($cursor) { $rArgs += @('--cursor', $cursor) }
-                $wr = Invoke-Orca $rArgs
-                if ($wr.Code -ne 0 -or -not ($wr.Json -is [hashtable] -and $wr.Json.ok)) { throw "读不了 transcript：$(Get-OrcaError $wr)" }
-                $tr = $wr.Json.result.transcript
-                $page = @($tr.messages | Where-Object { $_ })
-                foreach ($m in $page) { $msgs.Add($m) }
-                $cursor = [string]$tr.nextCursor
-                if (-not $cursor -or $page.Count -eq 0) { break }
-            }
+            $msgs = @(Read-OrcaTranscriptMessages $id)
             $startUtc = ConvertTo-UtcDateTime $(if ($info.Contains('started')) { $info['started'] } else { $null })
             $afterMsgs = @(
                 foreach ($m in $msgs) {
@@ -1425,18 +1480,64 @@ try {
             $texts = foreach ($entry in $afterMsgs) {
                 foreach ($b in @($entry.Msg.blocks)) { if ($b.type -eq 'text' -and $b.text) { $b.text } }
             }
-            $report = [string](@($texts) | Select-Object -Last 1)
+            $transcriptText = [string](@($texts) | Select-Object -Last 1)
             # 续接的会话里 codex 常把完整报告写进 worker_done，交付后再补一句短话；
-            # 收集时这句短话可能还没写完（B3-F2 只存下了「B3-F2」）。两者取长的。
+            # 收集时这句短话可能还没写完（B3-F2 只存下了「B3-F2」）。开发角色照旧两者取长；
+            # 审查角色还要防 Orca 截断和双边结论冲突。
             $body = [string]$done.body
-            if (-not $report) { $report = $body; $notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的正文') }
-            elseif ($body.Length -gt $report.Length) { $report = $body; $notes.Add('NOTE worker_done 正文比 transcript 最后一段长，存的是 worker_done 的正文') }
+            if ($role -ne 'review') {
+                $report = Select-LongerCodexReport $transcriptText $body $notes
+            } elseif (Test-TranscriptTextTruncated $transcriptText) {
+                $report = $body
+                $notes.Add('NOTE transcript 最后一段被 Orca 截断，改用 worker_done 正文（完整报告见 codex 会话日志 ~\.codex\sessions\<年>\<月>\<日>\rollout-*.jsonl 的 task_complete.last_agent_message）')
+            } else {
+                $tVerdict = Get-ReviewVerdict $transcriptText
+                $bVerdict = Get-ReviewVerdict $body
+                if ($tVerdict -and $bVerdict -and ($tVerdict -ne $bVerdict)) {
+                    $verdictConflict = $true
+                    $ok = $false
+                    $notes.Add("REVIEW_VERDICT_CONFLICT transcript=$tVerdict worker_done=$bVerdict（两份原文已分别存于 $transcriptPath 与 $workerDonePath；恢复见 references/orca.md）")
+                    foreach ($pair in @(
+                        @($transcriptPath, $transcriptText),
+                        @($workerDonePath, $body)
+                    )) {
+                        try {
+                            Set-Content -LiteralPath $pair[0] -Value $pair[1] -Encoding utf8NoBOM -ErrorAction Stop
+                        } catch {
+                            $notes.Add("ERROR 写入冲突原文 $($pair[0]) 失败：$($_.Exception.Message)")
+                        }
+                    }
+                    if (Test-Path -LiteralPath $reportPath -PathType Leaf) {
+                        try {
+                            Remove-Item -LiteralPath $reportPath -Force -ErrorAction Stop
+                        } catch {
+                            $notes.Add("ERROR 删除旧报告 $reportPath 失败：$($_.Exception.Message)")
+                        }
+                    }
+                } elseif ($tVerdict -and -not $bVerdict) {
+                    $report = $transcriptText
+                    if ($body.Length -gt $transcriptText.Length) {
+                        $notes.Add('NOTE worker_done 正文没有结论，存的是 transcript 最后一段')
+                    }
+                } elseif ($bVerdict -and -not $tVerdict) {
+                    $report = $body
+                    if (-not $transcriptText) {
+                        $notes.Add('NOTE transcript 里没有正文，存的是 worker_done 的正文')
+                    } elseif ($body.Length -gt $transcriptText.Length) {
+                        $notes.Add('NOTE worker_done 正文比 transcript 最后一段长，存的是 worker_done 的正文')
+                    } else {
+                        $notes.Add('NOTE transcript 最后一段没有结论，存的是 worker_done 的正文')
+                    }
+                } else {
+                    $report = Select-LongerCodexReport $transcriptText $body $notes
+                }
+            }
         } else {
             $report = "Subject: $($done.subject)`n`n$($done.body)"
         }
-        $reportPath = Join-Path $dir "logs\$Name.md"
-        Set-Content -LiteralPath $reportPath -Value $report -Encoding utf8NoBOM
-        $ok = $true
+        if (-not $verdictConflict) {
+            Set-Content -LiteralPath $reportPath -Value $report -Encoding utf8NoBOM
+        }
         if ($role -eq 'review') {
             if ($outcome -cne 'succeeded') {
                 $ok = $false
@@ -1448,9 +1549,10 @@ try {
         }
         $verdict = ''
         if ($role -eq 'review') {
-            $lastLine = @($report -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
-            if ($lastLine -match '^\W*(PASS|NEEDS_CHANGES)\W*$') { $verdict = $Matches[1] }
-            else { $ok = $false; $notes.Add('REVIEW_VERDICT_MISSING 报告最后一行不是 PASS 或 NEEDS_CHANGES') }
+            if (-not $verdictConflict) {
+                $verdict = Get-ReviewVerdict $report
+                if (-not $verdict) { $ok = $false; $notes.Add('REVIEW_VERDICT_MISSING 报告最后一行不是 PASS 或 NEEDS_CHANGES') }
+            }
         } else {
             $gitRoot = Get-ReportGitRoot $(if ($rnr -eq 'codex') { $report } else { [string]$done.body })
             $oldWt = [string]$info.old_worktree
@@ -1518,7 +1620,12 @@ try {
             if ($latestInfo.Contains('accepted_items')) { $null = $latestInfo.Remove('accepted_items') }
         }
         "$(if ($collectOk) { 'COLLECT_OK' } else { 'COLLECT_FAILED' }) $Name $rnr dispatch=$id outcome=$outcome$secs" + $(if ($verdict) { " review=$verdict" } else { '' })
-        "  output: $reportPath"
+        if ($verdictConflict) {
+            "  transcript: $transcriptPath"
+            "  worker_done: $workerDonePath"
+        } else {
+            "  output: $reportPath"
+        }
         $notes
         $r.Lines
         if (-not $collectOk) { exit 1 }

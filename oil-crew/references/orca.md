@@ -27,9 +27,13 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 
 1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。新会话在通过 HEAD、工作树检查后用 `ORCA orchestration worker-start` 派发（agy 用 agent `antigravity`，codex 用 `codex`）。模型和推理强度取 `-Model` / `-Effort` 或 `oil-delegate\config.json` 的固定值。dispatch id、角色、模型和强度记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里的 Orca 提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。
-3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`：agy 取 `worker_done` 正文（它的 transcript 最后一段只是摘要）；codex 取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个，开发和审查都一样。所以审查模板都要求正文写完整报告。审查读最后一行的 `PASS` 或 `NEEDS_CHANGES`；然后自动 `check`，审查用只读模式。之后照 `workflow.md` 测试、快照、分诊。
+3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`。它把报告原文存进 `logs\<名>.md`：agy 取 `worker_done` 正文（它的 transcript 最后一段只是摘要）；codex 开发角色取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个；codex 审查角色会先核对选中的 transcript 最后一段是否被 Orca 截断（只看这一段文本本身是否以 `… (truncated)` 结尾，不看整页 `warnings`），被截断时不当报告候选，改用 `worker_done` 正文并输出 `NOTE`（若 `worker_done` 也读不出结论，照旧报 `REVIEW_VERDICT_MISSING`，完整报告按下面「取报告」从 codex 会话日志取）。未截断时从两份各自最后一行读 `PASS` 或 `NEEDS_CHANGES`：两份都有结论且相同取较长的那份；只有一份读得出结论就用那一份；两份都有结论且不同时判失败（`collected_ok=false`），输出点名两边结论，两份原文分别存在 `logs\<名>.transcript.md` 和 `logs\<名>.worker_done.md`（路径写在输出里），门禁因此拒收。所以审查模板都要求正文写完整报告。之后自动 `check`（审查用只读模式），再照 `workflow.md` 测试、快照、分诊。
+   - **审查结论冲突的恢复：** 有两条已有路径：
+     1. 续接同一审查会话：写一份短提示词（须包含当前 `HEAD` 完整提交号），要求它重交完整报告、最后一行写结论；运行 `task.ps1 dispatch -Runner codex -Role review -Name <新名> -PromptFile <文件> -Resume`，再 `task.ps1 collect -Name <新名>`（`orca orchestration send` 会生成新的 `follow_up` dispatch id，不能沿用旧名字重收集）。
+     2. 重新生成审查提示词（`task.ps1 prompt`），用新 `-Name` 另派一次审查。
+     - 同名重跑 `collect -Name <原名>` 只适合 `worker_done` 没变、只是 `transcript` 当时还在变的情形。
    - agy 只交了摘要、`collect` 报 `REVIEW_VERDICT_MISSING` 时，用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出完整报告（agy 改成 structured 模式后这条还能不能用【待核验】）。
-   - `collect` 报 `读不了 transcript：source_changed`：Orca 读 codex transcript 时它正好在变，重跑一次 `collect` 就好（2026-12-07 T10 碰到一次）。
+   - `worker-read` 遇到 `source_changed`（Orca 读 codex transcript 时它正好在变）：`collect` 会丢掉前一次读到的分页、不带旧游标自动从头重读一次；第二次仍失败才报错（报第二次的实际错误，不一定还是 `source_changed`；若仍为 `source_changed`，再重跑 `collect` 即可）。
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 

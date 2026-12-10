@@ -203,6 +203,20 @@ switch ($all[1]) {
         if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Raw -Encoding utf8 } else { '{"ok":true,"result":{"messages":[]}}' }
     }
     'worker-read' {
+        $seqFile = Join-Path $dir 'worker-read-seq.json'
+        if (Test-Path -LiteralPath $seqFile) {
+            $plan = @(Get-Content -LiteralPath $seqFile -Raw -Encoding utf8 | ConvertFrom-Json)
+            $idxFile = Join-Path $dir 'worker-read-idx.txt'
+            $idx = if (Test-Path -LiteralPath $idxFile) { [int](Get-Content -LiteralPath $idxFile -Raw).Trim() } else { 0 }
+            if ($idx -ge $plan.Count) {
+                '{"ok":false,"error":{"code":"unexpected_call","message":"worker-read called too many times"}}'
+                exit 1
+            }
+            $step = $plan[$idx]
+            [IO.File]::WriteAllText($idxFile, [string]($idx + 1), [Text.UTF8Encoding]::new($false))
+            [string]$step.raw
+            exit ([int]$step.code)
+        }
         $cursor = Get-Arg '--cursor'
         $f = if ($cursor) { Join-Path $dir "transcript.$cursor.json" } else { Join-Path $dir 'transcript.json' }
         if (-not (Test-Path -LiteralPath $f)) {
@@ -3071,6 +3085,310 @@ class CrewTests(unittest.TestCase):
         self.assertIn("CHECK_OK r1-dev", r_wrong_root.stdout)
         self.assertNotIn("OLD_WORKTREE_CHANGED", r_wrong_root.stdout)
 
+    def test_orca_collect_conflict_truncation_source_changed_and_f13(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        self.assertEqual(task("start").returncode, 0)
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state_path = t1_dir / "state.json"
+        card = t1_dir / "card.md"
+        _write_lf(card, card.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        crew_file = tool_dir / "crew.json"
+        crew = json.loads(crew_file.read_text(encoding="utf-8"))
+        crew["test_command"] = f'& "{sys.executable}" -c "print(\'ok\')"'
+        _write_lf(crew_file, json.dumps(crew, indent=2))
+
+        _write_lf(wt / "src" / "app.py", "def ok():\n    return 88\n")
+        self.assertEqual(task("snapshot", "-Name", "r1").returncode, 0)
+        self._seed_gate_passed(tool_dir, "T01", env=env, test_name="r1", seed_review=False)
+        head_sha = _git(wt, ["rev-parse", "HEAD"], env)
+        rev_prompt = t1_dir / "prompts" / "r1-review.md"
+        _write_lf(rev_prompt, f"审查 {head_sha}\n")
+        self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r1-review").returncode, 0)
+
+        msg = t1_dir / "sq.txt"
+        _write_lf(msg, "T01: collect closure\n")
+        t_msg = _now_ms(10)
+        logs_dir = t1_dir / "logs"
+        seq_file = orca_dir / "worker-read-seq.json"
+        idx_file = orca_dir / "worker-read-idx.txt"
+
+        def write_read_seq(steps: list[tuple[int, dict]]) -> None:
+            idx_file.unlink(missing_ok=True)
+            payload = [{"code": c, "raw": json.dumps(body, ensure_ascii=False)} for c, body in steps]
+            _write_lf(seq_file, json.dumps(payload, ensure_ascii=False))
+
+        # 1. source_changed twice after reading page 1 -> errors out, no infinite retry, state not written
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "ok")])
+        write_read_seq([
+            (0, {"ok": True, "result": {"transcript": {"nextCursor": "p2", "messages": [
+                {"role": "assistant", "timestamp": t_msg + 10, "blocks": [{"type": "text", "text": "旧分页"}]}
+            ]}}}),
+            (1, {"ok": False, "error": {"code": "source_changed", "message": "changed 1"}}),
+            (1, {"ok": False, "error": {"code": "source_changed", "message": "changed 2"}}),
+        ])
+        calls_before = len((orca_dir / "calls.log").read_text(encoding="utf-8").splitlines())
+        r_sc2 = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_sc2.returncode, 2, r_sc2.stdout + r_sc2.stderr)
+        self.assertIn("读不了 transcript：source_changed", r_sc2.stdout)
+        self.assertFalse((logs_dir / "r1-review.md").exists())
+        sc2_state = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+        self.assertNotIn("collected_ok", sc2_state)
+        self.assertNotIn("verdict", sc2_state)
+        self.assertNotIn("ended", sc2_state)
+        sc2_calls = [ln for ln in (orca_dir / "calls.log").read_text(encoding="utf-8").splitlines()[calls_before:]
+                     if "worker-read" in ln]
+        self.assertEqual(len(sc2_calls), 3, sc2_calls)
+
+        # 2. source_changed after reading page 1, fresh 2-page retry succeeds without old cursor or concatenated pages
+        write_read_seq([
+            (0, {"ok": True, "result": {"transcript": {"nextCursor": "p2", "messages": [
+                {"role": "assistant", "timestamp": t_msg + 9000, "blocks": [{"type": "text", "text": "旧第一页残留\n\nNEEDS_CHANGES"}]}
+            ]}}}),
+            (1, {"ok": False, "error": {"code": "source_changed", "message": "changed once"}}),
+            (0, {"ok": True, "result": {"transcript": {"nextCursor": "p2_new", "messages": [
+                {"role": "assistant", "timestamp": t_msg + 10, "blocks": [{"type": "text", "text": "重读第一页过程输出"}]}
+            ]}}}),
+            (0, {"ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 20, "blocks": [{"type": "text", "text": "重读第二页完整\n\nPASS"}]}
+            ]}}}),
+        ])
+        calls_before = len((orca_dir / "calls.log").read_text(encoding="utf-8").splitlines())
+        r_sc1 = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_sc1.returncode, 0, r_sc1.stdout + r_sc1.stderr)
+        self.assertIn("COLLECT_OK r1-review codex", r_sc1.stdout)
+        self.assertIn("review=PASS", r_sc1.stdout)
+        report_sc1 = (logs_dir / "r1-review.md").read_text(encoding="utf-8").strip()
+        self.assertEqual(report_sc1, "重读第二页完整\n\nPASS")
+        self.assertNotIn("旧第一页残留", report_sc1)
+        self.assertNotIn("重读第一页过程输出", report_sc1)
+        sc1_calls = [ln for ln in (orca_dir / "calls.log").read_text(encoding="utf-8").splitlines()[calls_before:]
+                     if "worker-read" in ln]
+        self.assertEqual(len(sc1_calls), 4, sc1_calls)
+        self.assertNotIn("--cursor", sc1_calls[0])
+        self.assertIn("--cursor p2", sc1_calls[1])
+        self.assertNotIn("--cursor", sc1_calls[2])
+        self.assertIn("--cursor p2_new", sc1_calls[3])
+        seq_file.unlink(missing_ok=True)
+        idx_file.unlink(missing_ok=True)
+
+        # 3. F12 conflict in both directions (all other gate conditions pass -> squash refuses naming r1-review)
+        tr_file = logs_dir / "r1-review.transcript.md"
+        wd_file = logs_dir / "r1-review.worker_done.md"
+        for idx_conf, (tr_text, wd_text, tr_v, wd_v) in enumerate((
+            ("详细检查没有问题，结论如下：\n\nPASS", "阻塞问题\n\nNEEDS_CHANGES", "PASS", "NEEDS_CHANGES"),
+            ("发现问题\n\nNEEDS_CHANGES", ("很长的总结说明，比上面那段长得多\n" * 4) + "\nPASS", "NEEDS_CHANGES", "PASS"),
+        )):
+            with self.subTest(conflict=(tr_v, wd_v)):
+                _write_lf(orca_dir / "transcript.json", json.dumps({
+                    "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                        {"role": "assistant", "timestamp": t_msg + 30, "blocks": [{"type": "text", "text": tr_text}]}
+                    ]}}
+                }, ensure_ascii=False))
+                _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", wd_text)])
+                r_conf = task("collect", "-Name", "r1-review")
+                self.assertEqual(r_conf.returncode, 1, r_conf.stdout + r_conf.stderr)
+                self.assertIn("COLLECT_FAILED r1-review codex", r_conf.stdout)
+                self.assertIn("REVIEW_VERDICT_CONFLICT", r_conf.stdout)
+                self.assertIn(f"transcript={tr_v}", r_conf.stdout)
+                self.assertIn(f"worker_done={wd_v}", r_conf.stdout)
+                self.assertIn(str(tr_file), r_conf.stdout)
+                self.assertIn(str(wd_file), r_conf.stdout)
+                self.assertEqual(tr_file.read_text(encoding="utf-8").strip(), tr_text.strip())
+                self.assertEqual(wd_file.read_text(encoding="utf-8").strip(), wd_text.strip())
+                self.assertFalse((logs_dir / "r1-review.md").exists())
+                st_conf = json.loads(state_path.read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+                self.assertIs(st_conf["collected_ok"], False)
+                self.assertNotIn("verdict", st_conf)
+
+                if idx_conf == 0:
+                    r_sq_conf = task("squash", "-MessageFile", str(msg))
+                    self.assertEqual(r_sq_conf.returncode, 1, r_sq_conf.stdout + r_sq_conf.stderr)
+                    self.assertEqual(
+                        [ln for ln in r_sq_conf.stdout.splitlines() if ln.startswith("GATE_REFUSED ")],
+                        ["GATE_REFUSED 最后一次审查 r1-review 收集未成功（outcome=succeeded check=CHECK_OK）"],
+                    )
+                    self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+
+        # 4. Same verdict on both -> keeps longer one and preserves existing output
+        longer_tr = "很长的 transcript 审查正文\n详情如下\n\nPASS"
+        shorter_wd = "简短 PASS\nPASS"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 40, "blocks": [{"type": "text", "text": longer_tr}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", shorter_wd)])
+        r_same_tr = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_same_tr.returncode, 0, r_same_tr.stdout + r_same_tr.stderr)
+        self.assertIn("review=PASS", r_same_tr.stdout)
+        self.assertNotIn("NOTE", r_same_tr.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), longer_tr)
+
+        shorter_tr = "PASS"
+        longer_wd = "worker_done 正文更长且同样是 PASS\n\nPASS"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 40, "blocks": [{"type": "text", "text": shorter_tr}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", longer_wd)])
+        r_same_wd = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_same_wd.returncode, 0, r_same_wd.stdout + r_same_wd.stderr)
+        self.assertIn("review=PASS", r_same_wd.stdout)
+        self.assertIn("NOTE worker_done 正文比 transcript 最后一段长，存的是 worker_done 的正文", r_same_wd.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), longer_wd)
+
+        mixed_tr = "详细评审通过\n\nPASS"
+        lower_wd = "pass"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 45, "blocks": [{"type": "text", "text": mixed_tr}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", lower_wd)])
+        r_same_case = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_same_case.returncode, 0, r_same_case.stdout + r_same_case.stderr)
+        self.assertIn("review=PASS", r_same_case.stdout)
+        self.assertNotIn("REVIEW_VERDICT_CONFLICT", r_same_case.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), mixed_tr)
+
+        # 5. Only one side has a valid verdict (both directions) -> picks the one with verdict even if shorter
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 50, "blocks": [{"type": "text", "text": "简短结论\nPASS"}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "这是一段比 transcript 长得多的摘要说明，但结尾没有任何审查结论。")])
+        r_only_tr = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_only_tr.returncode, 0, r_only_tr.stdout + r_only_tr.stderr)
+        self.assertIn("review=PASS", r_only_tr.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), "简短结论\nPASS")
+
+        long_no_verdict_tr = "这是一段很长的审查草稿，展开讲了很多细节，但末尾没有写结论行。"
+        short_verdict_wd = "最终结论\nNEEDS_CHANGES"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": t_msg + 55, "blocks": [{"type": "text", "text": long_no_verdict_tr}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", short_verdict_wd)])
+        r_only_wd = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_only_wd.returncode, 0, r_only_wd.stdout + r_only_wd.stderr)
+        self.assertIn("review=NEEDS_CHANGES", r_only_wd.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), short_verdict_wd)
+
+        # 6. Truncated transcript block: selected block ends with … (truncated) -> uses worker_done + NOTE;
+        #    if worker_done also lacks verdict -> REVIEW_VERDICT_MISSING + NOTE pointing to codex session log;
+        #    if page warnings exist & earlier block truncated but selected block complete -> uses selected block.
+        clipped_text = ("过长的内容被截断...\n" * 6) + "… (truncated)"
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True,
+            "result": {
+                "warnings": ["Oversized transcript text was clipped."],
+                "transcript": {"nextCursor": None, "messages": [
+                    {"role": "assistant", "timestamp": t_msg + 60, "blocks": [{"type": "text", "text": clipped_text}]}
+                ]},
+            },
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "完整审查意见\nNEEDS_CHANGES")])
+        r_trunc_ok = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_trunc_ok.returncode, 0, r_trunc_ok.stdout + r_trunc_ok.stderr)
+        self.assertIn("review=NEEDS_CHANGES", r_trunc_ok.stdout)
+        self.assertTrue(any(ln.startswith("NOTE ") and "截断" in ln for ln in r_trunc_ok.stdout.splitlines()), r_trunc_ok.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), "完整审查意见\nNEEDS_CHANGES")
+
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True,
+            "result": {
+                "warnings": ["Oversized transcript text was clipped."],
+                "transcript": {"nextCursor": None, "messages": [
+                    {"role": "assistant", "timestamp": t_msg + 65, "blocks": [{"type": "text", "text": clipped_text + "\n"}]}
+                ]},
+            },
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "摘要")])
+        r_trunc_miss = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_trunc_miss.returncode, 1, r_trunc_miss.stdout + r_trunc_miss.stderr)
+        self.assertIn("REVIEW_VERDICT_MISSING", r_trunc_miss.stdout)
+        self.assertTrue(
+            any(ln.startswith("NOTE ") and "截断" in ln and "rollout-*.jsonl" in ln for ln in r_trunc_miss.stdout.splitlines()),
+            r_trunc_miss.stdout,
+        )
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), "摘要")
+
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True,
+            "result": {
+                "warnings": ["Oversized transcript text was clipped."],
+                "transcript": {"nextCursor": None, "messages": [
+                    {"role": "assistant", "timestamp": t_msg + 70, "blocks": [{"type": "text", "text": clipped_text}]},
+                    {"role": "assistant", "timestamp": t_msg + 75, "blocks": [{"type": "text", "text": "完整最终审查\n\nPASS"}]},
+                ]},
+            },
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "摘要")])
+        r_warn_ok = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_warn_ok.returncode, 0, r_warn_ok.stdout + r_warn_ok.stderr)
+        self.assertIn("review=PASS", r_warn_ok.stdout)
+        self.assertNotIn("截断", r_warn_ok.stdout)
+        self.assertEqual((logs_dir / "r1-review.md").read_text(encoding="utf-8").strip(), "完整最终审查\n\nPASS")
+
+        # Dev role keeps taking the longer text even if transcript ends with … (truncated)
+        st_dev = json.loads(state_path.read_text(encoding="utf-8"))
+        dev_base = dict(st_dev["orca"]["runs"]["r1-review"])
+        dev_base.pop("verdict", None)
+        dev_base["role"] = "dev"
+        dev_base["dispatch"] = "ctx_codex_dev"
+        dev_base["started"] = "2020-01-01T00:00:00Z"
+        st_dev["orca"]["runs"]["r1-dev-codex"] = dev_base
+        _write_lf(state_path, json.dumps(st_dev, ensure_ascii=False, indent=2) + "\n")
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": clipped_text}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_dev", "dev", "短摘要")])
+        r_dev_trunc = task("collect", "-Name", "r1-dev-codex")
+        self.assertEqual(r_dev_trunc.returncode, 0, r_dev_trunc.stdout + r_dev_trunc.stderr)
+        self.assertNotIn("截断", r_dev_trunc.stdout)
+        self.assertEqual((logs_dir / "r1-dev-codex.md").read_text(encoding="utf-8").strip(), clipped_text)
+
+        # 7. F13: Orca review earlier, run review later on the same tree -> gate uses the later run record
+        st_f13 = json.loads(state_path.read_text(encoding="utf-8"))
+        orca_rev = st_f13["orca"]["runs"]["r1-review"]
+        orca_dt = datetime.fromisoformat(orca_rev["started"].replace("Z", "+00:00"))
+        later_dt = (orca_dt + timedelta(seconds=10)).isoformat()
+        run_rev_base = {
+            "runner": "codex",
+            "role": "review",
+            "head": orca_rev["head"],
+            "tree": orca_rev["tree"],
+            "started": later_dt,
+            "ended": later_dt,
+            "seconds": 3,
+            "collected_ok": True,
+            "check": "CHECK_OK",
+        }
+        st_f13["orca"]["runs"]["r1-review"]["verdict"] = "PASS"
+        st_f13["runs"] = {"r2-run-review": dict(run_rev_base, verdict="NEEDS_CHANGES")}
+        _write_lf(state_path, json.dumps(st_f13, ensure_ascii=False, indent=2) + "\n")
+        r_sq_f13_nc = task("squash", "-MessageFile", str(msg))
+        self.assertEqual(r_sq_f13_nc.returncode, 1, r_sq_f13_nc.stdout + r_sq_f13_nc.stderr)
+        self.assertEqual(
+            [ln for ln in r_sq_f13_nc.stdout.splitlines() if ln.startswith("GATE_REFUSED ")],
+            ["GATE_REFUSED 最后一次审查 r2-run-review 结论为 NEEDS_CHANGES（需要 PASS 或主控 accept）"],
+        )
+
+        st_f13["orca"]["runs"]["r1-review"]["verdict"] = "NEEDS_CHANGES"
+        st_f13["runs"]["r2-run-review"]["verdict"] = "PASS"
+        _write_lf(state_path, json.dumps(st_f13, ensure_ascii=False, indent=2) + "\n")
+        r_sq_f13_ok = task("squash", "-MessageFile", str(msg))
+        self.assertEqual(r_sq_f13_ok.returncode, 0, r_sq_f13_ok.stdout + r_sq_f13_ok.stderr)
+        self.assertIn("GATE_OK r2-run-review PASS", r_sq_f13_ok.stdout)
+
     def test_docs_cross_check_commands_and_status_header(self):
         task_src = TASK_PS1.read_text(encoding="utf-8")
         m = re.search(r"\[ValidateSet\(([^)]+)\)\]\[string\]\$Command\b", task_src)
@@ -5412,7 +5730,102 @@ sys.stdout.flush()
         r_ok_final = task("collect", "-Name", "r1-review", task_id="T02")
         self.assertEqual(r_ok_final.returncode, 0, r_ok_final.stdout + r_ok_final.stderr)
         self.assertIn("COLLECT_OK", r_ok_final.stdout)
-        self.assertEqual(task("squash", "-MessageFile", str(msg2), task_id="T02").returncode, 0)
+
+        # F3: Even if writing conflict evidence fails (e.g. transcript.md is an existing directory),
+        # collect must emit an error line, still clear verdict & collected_ok=False, and keep gate closed.
+        tr_conflict_path = t2_dir / "logs" / "r1-review.transcript.md"
+        wd_conflict_path = t2_dir / "logs" / "r1-review.worker_done.md"
+        tr_conflict_path.mkdir(parents=True, exist_ok=True)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(20), "blocks": [{"type": "text", "text": "阻塞问题\nNEEDS_CHANGES"}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "很长很长的总结报告但写了通过\n\nPASS")], outcome="succeeded")
+        r_err_conflict = task("collect", "-Name", "r1-review", task_id="T02")
+        self.assertEqual(r_err_conflict.returncode, 1, r_err_conflict.stdout + r_err_conflict.stderr)
+        self.assertIn("COLLECT_FAILED", r_err_conflict.stdout)
+        self.assertIn("REVIEW_VERDICT_CONFLICT", r_err_conflict.stdout)
+        self.assertTrue(
+            any(ln.startswith("ERROR ") and "r1-review.transcript.md" in ln for ln in r_err_conflict.stdout.splitlines()),
+            r_err_conflict.stdout,
+        )
+        self.assertTrue(wd_conflict_path.exists())
+        self.assertFalse((t2_dir / "logs" / "r1-review.md").exists())
+        st2_err_conf = json.loads((t2_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+        self.assertIs(st2_err_conf["collected_ok"], False)
+        self.assertNotIn("verdict", st2_err_conf)
+        r_sq_err_conf = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq_err_conf.returncode, 1, r_sq_err_conf.stdout + r_sq_err_conf.stderr)
+        self.assertEqual(
+            [ln for ln in r_sq_err_conf.stdout.splitlines() if ln.startswith("GATE_REFUSED ")],
+            ["GATE_REFUSED 最后一次审查 r1-review 收集未成功（outcome=succeeded check=CHECK_OK）"],
+        )
+        tr_conflict_path.rmdir()
+
+        # Re-collecting an already collected PASS review with conflicting verdicts must clear verdict & collected_ok and block squash/accept
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(20), "blocks": [{"type": "text", "text": "阻塞问题\nNEEDS_CHANGES"}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "很长很长的总结报告但写了通过\n\nPASS")], outcome="succeeded")
+        r_recollect_conflict = task("collect", "-Name", "r1-review", task_id="T02")
+        self.assertEqual(r_recollect_conflict.returncode, 1, r_recollect_conflict.stdout + r_recollect_conflict.stderr)
+        self.assertIn("COLLECT_FAILED", r_recollect_conflict.stdout)
+        self.assertNotIn("COLLECT_OK", r_recollect_conflict.stdout)
+        self.assertIn("REVIEW_VERDICT_CONFLICT", r_recollect_conflict.stdout)
+        self.assertIn("transcript=NEEDS_CHANGES", r_recollect_conflict.stdout)
+        self.assertIn("worker_done=PASS", r_recollect_conflict.stdout)
+        self.assertTrue((t2_dir / "logs" / "r1-review.transcript.md").exists())
+        self.assertTrue((t2_dir / "logs" / "r1-review.worker_done.md").exists())
+        self.assertFalse((t2_dir / "logs" / "r1-review.md").exists())
+        st2_conflict = json.loads((t2_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-review"]
+        self.assertIs(st2_conflict["collected_ok"], False)
+        self.assertNotIn("verdict", st2_conflict)
+
+        r_acc_conflict = task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02")
+        self.assertEqual(r_acc_conflict.returncode, 1, r_acc_conflict.stdout + r_acc_conflict.stderr)
+        self.assertEqual(
+            [ln for ln in r_acc_conflict.stdout.splitlines() if ln.startswith("ACCEPT_REFUSED ")],
+            ["ACCEPT_REFUSED 最后一次审查 r1-review 收集未成功（outcome=succeeded check=CHECK_OK）"],
+        )
+        r_sq_conflict = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq_conflict.returncode, 1, r_sq_conflict.stdout + r_sq_conflict.stderr)
+        self.assertEqual(
+            [ln for ln in r_sq_conflict.stdout.splitlines() if ln.startswith("GATE_REFUSED ")],
+            ["GATE_REFUSED 最后一次审查 r1-review 收集未成功（outcome=succeeded check=CHECK_OK）"],
+        )
+        self.assertEqual(_git(repo, ["branch", "--list", "agent/T02-wip"], env), "")
+
+        # F2: Recover via dispatch -Resume (follow_up gets new dispatch id ctx_codex_f) + collect -Name r1-review-2
+        t2_head_sha = _git(wt2, ["rev-parse", "HEAD"], env)
+        resubmit_prompt = t2_dir / "prompts" / "r1-review-2.md"
+        _write_lf(resubmit_prompt, f"续接同一审查会话重交完整报告，当前 HEAD {t2_head_sha}，最后一行写 PASS 或 NEEDS_CHANGES。\n")
+        r_resub_disp = task(
+            "dispatch", "-Runner", "codex", "-Role", "review",
+            "-Name", "r1-review-2", "-PromptFile", str(resubmit_prompt), "-Resume", task_id="T02",
+        )
+        self.assertEqual(r_resub_disp.returncode, 0, r_resub_disp.stdout + r_resub_disp.stderr)
+        self.assertIn("dispatch=ctx_codex_f", r_resub_disp.stdout)
+        self.assertIn("resumed_from=ctx_codex", r_resub_disp.stdout)
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(30), "blocks": [{"type": "text", "text": "完整复核报告\n\nPASS"}]}
+            ]}}
+        }, ensure_ascii=False))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex_f", "rev2", "完整复核报告\n\nPASS")], outcome="succeeded")
+        r_recovered = task("collect", "-Name", "r1-review-2", task_id="T02")
+        self.assertEqual(r_recovered.returncode, 0, r_recovered.stdout + r_recovered.stderr)
+        self.assertIn("COLLECT_OK r1-review-2 codex dispatch=ctx_codex_f", r_recovered.stdout)
+        self.assertIn("review=PASS", r_recovered.stdout)
+        st2_resub = json.loads((t2_dir / "state.json").read_text(encoding="utf-8"))["orca"]["runs"]["r1-review-2"]
+        self.assertIs(st2_resub["collected_ok"], True)
+        self.assertEqual(st2_resub["verdict"], "PASS")
+
+        r_sq_ok = task("squash", "-MessageFile", str(msg2), task_id="T02")
+        self.assertEqual(r_sq_ok.returncode, 0, r_sq_ok.stdout + r_sq_ok.stderr)
+        self.assertIn("GATE_OK r1-review-2 PASS", r_sq_ok.stdout)
 
     def test_t16_review_missing_or_invalid_started_gate_and_prompt(self):
         tool_dir, _, task = self.make_orca_fixture()
