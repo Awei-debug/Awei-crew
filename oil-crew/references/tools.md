@@ -1,6 +1,6 @@
 # 工具
 
-## `task.ps1` 的十个命令
+## `task.ps1` 的命令
 
 在工具目录里运行：`pwsh -NoProfile -File <oil-crew>\scripts\task.ps1 <命令> -Task <任务号> [-Root <工具目录>] [参数]`。
 
