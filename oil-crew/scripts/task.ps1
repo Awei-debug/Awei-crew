@@ -62,7 +62,7 @@ function Resolve-Abs([string]$PathValue, [string]$BaseDir) {
 }
 
 function Quote-PsSingle([string]$Value) {
-    "'" + $Value.Replace("'", "''") + "'"
+    "'" + ($Value -replace "['‘’‚‛]", '$0$0') + "'"   # PowerShell 也把这几个弯单引号当单引号
 }
 
 $Root       = Resolve-Abs $Root $origCwd
@@ -226,12 +226,6 @@ function ConvertTo-UtcDateTime([object]$Value) {
     $null
 }
 
-function Get-UtcTicks([object]$Value) {
-    $dt = ConvertTo-UtcDateTime $Value
-    if ($null -eq $dt) { return [long]0 }
-    $dt.Ticks
-}
-
 function Get-AllRunEntries($State) {
     $items = [System.Collections.Generic.List[object]]::new()
     $seq = 0
@@ -259,24 +253,30 @@ function Get-AllRunEntries($State) {
     $items
 }
 
-function Get-LatestReviewEntry($State) {
+function Get-ReviewEntryInfo($State) {
     $best = $null
     $bestTicks = [long]-1
     $bestSeq = -1
+    $invalidNames = [System.Collections.Generic.List[string]]::new()
     foreach ($item in (Get-AllRunEntries $State)) {
         $r = $item.Run
         $rnr = Get-DictField $r 'runner' ''
         $explicitRole = (Get-DictField $r 'role' '').ToLowerInvariant()
         $isRev = if ($explicitRole) { $explicitRole -eq 'review' } else { $rnr -eq 'codex' }
         if (-not $isRev) { continue }
-        $ticks = Get-UtcTicks $(if ($r.Contains('started')) { $r['started'] } else { $null })
+        $startedDt = ConvertTo-UtcDateTime $(if ($r.Contains('started')) { $r['started'] } else { $null })
+        if ($null -eq $startedDt) {
+            if ($invalidNames -notcontains $item.Name) { $invalidNames.Add($item.Name) }
+            continue
+        }
+        $ticks = $startedDt.Ticks
         if ($ticks -gt $bestTicks -or ($ticks -eq $bestTicks -and $item.Seq -gt $bestSeq)) {
             $best = $item
             $bestTicks = $ticks
             $bestSeq = $item.Seq
         }
     }
-    $best
+    [pscustomobject]@{ Latest = $best; InvalidNames = @($invalidNames) }
 }
 
 function Get-TestEntryStatus([object]$Entry, [string]$HeadTree, [string]$CmdHash) {
@@ -330,7 +330,16 @@ function Resolve-TaskTriageFile([string]$PathValue, [string]$BaseDir, [string]$T
 }
 
 function Test-LatestReviewEligible($State, [string]$TreeRepo, [string]$HeadTree, [string]$ExpectedName = '') {
-    $rev = Get-LatestReviewEntry $State
+    $revInfo = Get-ReviewEntryInfo $State
+    if ($revInfo.InvalidNames.Count -gt 0) {
+        return [pscustomobject]@{
+            Ok      = $false
+            Reason  = "审查 $($revInfo.InvalidNames -join ', ') 缺少或无法解析 started 时间戳，请补上 started 后再重跑"
+            Review  = $null
+            Verdict = ''
+        }
+    }
+    $rev = $revInfo.Latest
     if ($null -eq $rev) {
         return [pscustomobject]@{ Ok = $false; Reason = '缺少 review 审查记录'; Review = $null; Verdict = '' }
     }
@@ -1059,14 +1068,41 @@ try {
         if (-not (Test-Path -LiteralPath $tplPath)) { throw "没有模板 $tplPath" }
         $text = Get-Content -LiteralPath $tplPath -Raw -Encoding utf8
         if ($Extra -and -not $text.Contains('{{EXTRA}}')) { throw "模板 $Template 没有 {{EXTRA}} 占位，-Extra 会被丢掉" }
-        $snaps = @($s.snapshots)
-        $renamedSource = if ($Template -eq 'rereview') {
-            if ($snaps.Count -ge 1) { @($snaps[-1]) } else { @() }
+        $snaps = @(if ($s.Contains('snapshots') -and $null -ne $s.snapshots) { $s.snapshots })
+        $latestRevForPrev = (Get-ReviewEntryInfo $s).Latest
+        $prevFromReview = if ($null -ne $latestRevForPrev) { Get-DictField $latestRevForPrev.Run 'head' '' } else { '' }
+        $prevSha = if ($prevFromReview) { $prevFromReview } elseif ($snaps.Count -ge 2) { [string]$snaps[-2].sha } else { [string]$s.base }
+        $renamedSource = @(if ($Template -eq 'rereview') {
+            if ($snaps.Count -gt 0) {
+                $prevSnapIdx = -1
+                for ($i = $snaps.Count - 1; $i -ge 0; $i--) {
+                    if ($snaps[$i] -is [System.Collections.IDictionary] -and (Get-DictField $snaps[$i] 'sha' '') -ceq $prevSha) {
+                        $prevSnapIdx = $i
+                        break
+                    }
+                }
+                if ($prevSnapIdx -ge 0) {
+                    if ($prevSnapIdx -lt ($snaps.Count - 1)) { $snaps[($prevSnapIdx + 1)..($snaps.Count - 1)] }
+                } elseif ($prevSha -ceq ([string]$s.base)) {
+                    $snaps
+                } else {
+                    $afterShas = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                    $headForRange = [string]$s.head
+                    if ($prevSha -and $headForRange -and (Test-Path -LiteralPath $wt -PathType Container)) {
+                        try {
+                            foreach ($revSha in @(Invoke-Git @('-C', $wt, 'rev-list', "$prevSha..$headForRange"))) {
+                                if ($revSha) { $null = $afterShas.Add($revSha.Trim()) }
+                            }
+                        } catch { }
+                    }
+                    $snaps | Where-Object { $_ -is [System.Collections.IDictionary] -and $afterShas.Contains((Get-DictField $_ 'sha' '')) }
+                }
+            }
         } else {
             $snaps
-        }
+        })
         $renamedLines = @(foreach ($snap in $renamedSource) {
-            if ($snap -is [hashtable] -and $snap.ContainsKey('renamed') -and $null -ne $snap.renamed) {
+            if ($snap -is [System.Collections.IDictionary] -and $snap.Contains('renamed') -and $null -ne $snap.renamed) {
                 @($snap.renamed | Where-Object { $_ })
             }
         })
@@ -1075,12 +1111,10 @@ try {
         } else {
             ''
         }
-        $latestRevForPrev = Get-LatestReviewEntry $s
-        $prevFromReview = if ($null -ne $latestRevForPrev) { Get-DictField $latestRevForPrev.Run 'head' '' } else { '' }
         $values = [ordered]@{
             RULES = $rules.Replace('{{WT}}', $wt)
             TASK = $Task; WT = $wt; BRANCH = $branch; BASE = $s.base; HEAD = $s.head
-            PREV = $(if ($prevFromReview) { $prevFromReview } elseif ($snaps.Count -ge 2) { $snaps[-2].sha } else { $s.base })
+            PREV = $prevSha
             N = $Round; IDS = $Ids; EXTRA = $Extra; RENAMED_TESTS = $renamedSection
         }
         if ($text.Contains('{{CARD}}')) {
@@ -1602,7 +1636,7 @@ try {
         $wrapper = "`$ErrorActionPreference = 'Continue'; `$PSNativeCommandUseErrorActionPreference = `$false; `$LASTEXITCODE = 0`n$expanded`n`$ok = `$?; if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (-not `$ok) { exit 1 }; exit 0"
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
         $pwshExe = (Get-Process -Id $PID).Path
-        $outerWrapper = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$false`n`$logPath = $(Quote-PsSingle $log)`n& pwsh -NoProfile -EncodedCommand '$enc' *> `$logPath`nexit `$LASTEXITCODE"
+        $outerWrapper = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$false`n`$logPath = $(Quote-PsSingle $log)`n& $(Quote-PsSingle $pwshExe) -NoProfile -EncodedCommand '$enc' *> `$logPath`nexit `$LASTEXITCODE"
         $outerEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($outerWrapper))
         $timedOut = $false
         $code = 1

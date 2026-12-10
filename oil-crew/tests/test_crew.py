@@ -1532,7 +1532,7 @@ class CrewTests(unittest.TestCase):
         home = base / "home"
         home.mkdir()
         repo = base / "repo"
-        tool_dir = base / "工具 dir'1" / "my'crew"
+        tool_dir = base / "工具 dir'1’" / "my'crew"
         env = _clean_env(home)
         self.init_git_repo(repo, env=env)
 
@@ -5073,8 +5073,14 @@ sys.stdout.flush()
         wt6 = tool_dir / "wt" / "T06"
         t6_dir = tool_dir / "tasks" / "T06"
         c6 = t6_dir / "card.md"
-        _write_lf(c6, c6.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(c6, c6.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\ntests/*\n```"))
         _write_lf(wt6 / "src" / "app.py", "def ok():\n    return 100\n")
+        test_app6 = wt6 / "tests" / "test_app.py"
+        _write_lf(
+            test_app6,
+            "import unittest\n\n\nclass TestApp(unittest.TestCase):\n    def test_smoke_r1(self):\n        self.assertEqual(1 + 1, 2)\n",
+        )
+        expected_ren1 = "TEST_RENAMED tests/test_app.py：去掉 test_smoke；新增 test_smoke_r1；旧断言 1 行都在"
         self.assertEqual(task("snapshot", "-Name", "r1", task_id="T06").returncode, 0)
         r1_sha = _git(wt6, ["rev-parse", "HEAD"], env)
 
@@ -5089,8 +5095,13 @@ sys.stdout.flush()
         _write_inbox(orca_dir, [("worker_done", "ctx_codex", "r1", "nc")])
         self.assertEqual(task("collect", "-Name", "r1-review", task_id="T06").returncode, 0)
 
-        # Fix snapshot r2, then snapshot -Force AGENTS.md r3
+        # Fix snapshot r2 (with test rename), then snapshot -Force AGENTS.md r3
         _write_lf(wt6 / "src" / "app.py", "def ok():\n    return 200\n")
+        _write_lf(
+            test_app6,
+            "import unittest\n\n\nclass TestApp(unittest.TestCase):\n    def test_smoke_r2(self):\n        self.assertEqual(1 + 1, 2)\n",
+        )
+        expected_ren2 = "TEST_RENAMED tests/test_app.py：去掉 test_smoke_r1；新增 test_smoke_r2；旧断言 1 行都在"
         self.assertEqual(task("snapshot", "-Name", "r2", task_id="T06").returncode, 0)
         r2_sha = _git(wt6, ["rev-parse", "HEAD"], env)
 
@@ -5111,6 +5122,7 @@ sys.stdout.flush()
             self.assertEqual((t6_dir / "state.json").read_bytes(), state_before)
 
         # Take r3 (snapshot -Force AGENTS.md) and generate rereview prompt: {{PREV}} must equal r1_sha, NOT r2_sha!
+        # Renamed tests must cover all snapshots after {{PREV}} (r2 included, already-reviewed r1 excluded).
         _write_lf(wt6 / "AGENTS.md", "# Updated rules\n")
         self.assertEqual(task("snapshot", "-Name", "r3", "-Force", task_id="T06").returncode, 0)
         r3_sha = _git(wt6, ["rev-parse", "HEAD"], env)
@@ -5120,6 +5132,24 @@ sys.stdout.flush()
         self.assertIn(f"上一轮快照 `{r1_sha}`", rrp_text)
         self.assertIn(f"git diff {r1_sha} {r3_sha}", rrp_text)
         self.assertNotIn(r2_sha, rrp_text)
+        self.assertIn(expected_ren2, rrp_text)
+        self.assertNotIn(expected_ren1, rrp_text)
+
+        # Take r4 with another rename while r1-review is still latest -> both r2 (at -3) and r4 appear, r1 still excluded.
+        _write_lf(
+            test_app6,
+            "import unittest\n\n\nclass TestApp(unittest.TestCase):\n    def test_smoke_r4(self):\n        self.assertEqual(1 + 1, 2)\n",
+        )
+        expected_ren4 = "TEST_RENAMED tests/test_app.py：去掉 test_smoke_r2；新增 test_smoke_r4；旧断言 1 行都在"
+        self.assertEqual(task("snapshot", "-Name", "r4", task_id="T06").returncode, 0)
+        r4_sha = _git(wt6, ["rev-parse", "HEAD"], env)
+        r_rrp4 = task("prompt", "-Template", "rereview", "-Name", "r3-rereview", "-Round", "3", "-Ids", "F1", task_id="T06")
+        self.assertEqual(r_rrp4.returncode, 0, r_rrp4.stdout + r_rrp4.stderr)
+        rrp4_text = (t6_dir / "prompts" / "r3-rereview.md").read_text(encoding="utf-8")
+        self.assertIn(f"git diff {r1_sha} {r4_sha}", rrp4_text)
+        self.assertIn(expected_ren2, rrp4_text)
+        self.assertIn(expected_ren4, rrp4_text)
+        self.assertNotIn(expected_ren1, rrp4_text)
 
     def test_t16_status_distinguishes_all_test_states_and_gate_line(self):
         tool_dir, orca_dir, task = self.make_orca_fixture()
@@ -5383,6 +5413,187 @@ sys.stdout.flush()
         self.assertEqual(r_ok_final.returncode, 0, r_ok_final.stdout + r_ok_final.stderr)
         self.assertIn("COLLECT_OK", r_ok_final.stdout)
         self.assertEqual(task("squash", "-MessageFile", str(msg2), task_id="T02").returncode, 0)
+
+    def test_t16_review_missing_or_invalid_started_gate_and_prompt(self):
+        tool_dir, _, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+
+        # Part A: qualifying test + earlier PASS + review missing/unparseable started -> squash & status refuse, naming record.
+        self.assertEqual(task("start", task_id="T01").returncode, 0)
+        wt1 = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        state1_path = t1_dir / "state.json"
+        c1 = t1_dir / "card.md"
+        _write_lf(c1, c1.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 1\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T01").returncode, 0)
+        _write_lf(wt1 / "src" / "app.py", "def ok():\n    return 2\n")
+        self.assertEqual(task("snapshot", "-Name", "r2", task_id="T01").returncode, 0)
+        r2_sha = _git(wt1, ["rev-parse", "HEAD"], env)
+        r2_tree = _git(wt1, ["rev-parse", "HEAD^{tree}"], env)
+        self._seed_gate_passed(tool_dir, "T01", env=env, test_name="r2", review_name="r1-review")
+        passed_state1 = state1_path.read_bytes()
+
+        r_st1_ok = task("status", task_id="T01")
+        self.assertEqual(r_st1_ok.returncode, 0, r_st1_ok.stdout + r_st1_ok.stderr)
+        self.assertIn("门禁：可合并（审查通过 r1-review）", r_st1_ok.stdout)
+
+        msg1 = t1_dir / "sq.txt"
+        _write_lf(msg1, "T01: missing started gate check\n")
+        base_rev = dict(json.loads(passed_state1)["orca"]["runs"]["r1-review"], dispatch="ctx_codex_2", head=r2_sha, tree=r2_tree)
+        for case, container, started_val in (
+            ("missing_started", "orca", ...),
+            ("empty_started", "orca", ""),
+            ("bad_started", "orca", "not-a-timestamp"),
+            ("bool_started", "orca", True),
+            ("runs_missing_started", "runs", ...),
+        ):
+            with self.subTest(case=case):
+                st = json.loads(passed_state1)
+                bad_rev = dict(base_rev)
+                if started_val is ...:
+                    bad_rev.pop("started", None)
+                else:
+                    bad_rev["started"] = started_val
+                if container == "runs":
+                    bad_rev.pop("dispatch", None)
+                    st.setdefault("runs", {})["r2-review"] = bad_rev
+                else:
+                    st["orca"]["runs"]["r2-review"] = bad_rev
+                _write_lf(state1_path, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+                before = state1_path.read_bytes()
+
+                r_sq = task("squash", "-MessageFile", str(msg1), task_id="T01")
+                self.assertEqual(r_sq.returncode, 1, r_sq.stdout + r_sq.stderr)
+                refused_lines = [ln for ln in r_sq.stdout.splitlines() if ln.startswith("GATE_REFUSED ")]
+                self.assertEqual(len(refused_lines), 1, r_sq.stdout)
+                self.assertIn("r2-review", refused_lines[0])
+                self.assertNotIn("GATE_OK", r_sq.stdout)
+                self.assertEqual(_git(repo, ["branch", "--list", "agent/T01-wip"], env), "")
+                self.assertEqual(state1_path.read_bytes(), before)
+
+                r_st = task("status", task_id="T01")
+                self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+                gate_line = next(ln for ln in r_st.stdout.splitlines() if ln.startswith("门禁："))
+                self.assertTrue(gate_line.startswith("门禁：不可合并（"), gate_line)
+                self.assertIn("r2-review", gate_line)
+
+        # Valid numeric/offset timestamps are still accepted without narrowing ConvertTo-UtcDateTime.
+        for valid_case, valid_started in (
+            ("numeric_epoch_s", int(time.time()) + 3600),
+            ("string_epoch_s", str(int(time.time()) + 3600)),
+            ("tz_offset_str", "2099-01-01T08:00:00+08:00"),
+        ):
+            with self.subTest(valid_case=valid_case):
+                st = json.loads(passed_state1)
+                st["orca"]["runs"]["r2-review"] = dict(base_rev, started=valid_started)
+                _write_lf(state1_path, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+                r_st_valid = task("status", task_id="T01")
+                self.assertEqual(r_st_valid.returncode, 0, r_st_valid.stdout + r_st_valid.stderr)
+                self.assertIn("门禁：可合并（审查通过 r2-review）", r_st_valid.stdout)
+
+        # Part B: accept baseline (old NEEDS_CHANGES + valid triage passes), then newer missing-started refuses accept.
+        self.assertEqual(task("start", task_id="T02").returncode, 0)
+        wt2 = tool_dir / "wt" / "T02"
+        t2_dir = tool_dir / "tasks" / "T02"
+        state2_path = t2_dir / "state.json"
+        c2 = t2_dir / "card.md"
+        _write_lf(c2, c2.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        _write_lf(wt2 / "src" / "app.py", "def ok():\n    return 20\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T02").returncode, 0)
+        self._seed_gate_passed(tool_dir, "T02", env=env, test_name="r1", review_name="r1-review")
+        st2 = json.loads(state2_path.read_text(encoding="utf-8"))
+        st2["orca"]["runs"]["r1-review"]["verdict"] = "NEEDS_CHANGES"
+        _write_lf(state2_path, json.dumps(st2, ensure_ascii=False, indent=2) + "\n")
+        nc_baseline = state2_path.read_bytes()
+        triage2 = t2_dir / "r1-triage.md"
+        _write_lf(triage2, "- F1: deferred\n")
+
+        r_acc_base = task("accept", "-Name", "r1-review", "-Items", str(triage2), task_id="T02")
+        self.assertEqual(r_acc_base.returncode, 0, r_acc_base.stdout + r_acc_base.stderr)
+        self.assertIn("ACCEPTED r1-review", r_acc_base.stdout)
+
+        for acc_case, bad_started in (("missing", ...), ("unparseable", "bad-date")):
+            with self.subTest(acc_case=acc_case):
+                state2_path.write_bytes(nc_baseline)
+                st2_bad = json.loads(nc_baseline)
+                r2_bad = dict(st2_bad["orca"]["runs"]["r1-review"], dispatch="ctx_codex_2")
+                if bad_started is ...:
+                    r2_bad.pop("started", None)
+                else:
+                    r2_bad["started"] = bad_started
+                st2_bad["orca"]["runs"]["r2-review"] = r2_bad
+                _write_lf(state2_path, json.dumps(st2_bad, ensure_ascii=False, indent=2) + "\n")
+                before2 = state2_path.read_bytes()
+
+                for target_name in ("r1-review", "r2-review"):
+                    r_acc_ref = task("accept", "-Name", target_name, "-Items", str(triage2), task_id="T02")
+                    self.assertEqual(r_acc_ref.returncode, 1, r_acc_ref.stdout + r_acc_ref.stderr)
+                    ref_lines = [ln for ln in r_acc_ref.stdout.splitlines() if ln.startswith("ACCEPT_REFUSED ")]
+                    self.assertEqual(len(ref_lines), 1, r_acc_ref.stdout)
+                    self.assertIn("r2-review", ref_lines[0])
+                    self.assertEqual(state2_path.read_bytes(), before2)
+
+                r_st2 = task("status", task_id="T02")
+                self.assertEqual(r_st2.returncode, 0, r_st2.stdout + r_st2.stderr)
+                gate_line2 = next(ln for ln in r_st2.stdout.splitlines() if ln.startswith("门禁："))
+                self.assertTrue(gate_line2.startswith("门禁：不可合并（"), gate_line2)
+                self.assertIn("r2-review", gate_line2)
+
+        # Part C: prompt skips review records with missing/unparseable started when computing {{PREV}}.
+        self.assertEqual(task("start", task_id="T03").returncode, 0)
+        wt3 = tool_dir / "wt" / "T03"
+        t3_dir = tool_dir / "tasks" / "T03"
+        state3_path = t3_dir / "state.json"
+        c3 = t3_dir / "card.md"
+        _write_lf(c3, c3.read_text(encoding="utf-8").replace("```allow\n```", "```allow\nsrc/*\n```"))
+        base3_sha = json.loads(state3_path.read_text(encoding="utf-8"))["base"]
+
+        _write_lf(wt3 / "src" / "app.py", "def ok():\n    return 31\n")
+        self.assertEqual(task("snapshot", "-Name", "r1", task_id="T03").returncode, 0)
+        r3_1_sha = _git(wt3, ["rev-parse", "HEAD"], env)
+        r3_1_tree = _git(wt3, ["rev-parse", "HEAD^{tree}"], env)
+
+        # Only an invalid review exists on 1 snapshot -> skips it and falls back to base.
+        st3 = json.loads(state3_path.read_text(encoding="utf-8"))
+        st3["orca"] = {"runs": {"r1-review": {
+            "runner": "codex", "role": "review", "dispatch": "ctx_3_1",
+            "head": r3_1_sha, "tree": r3_1_tree, "verdict": "NEEDS_CHANGES",
+        }}}
+        _write_lf(state3_path, json.dumps(st3, ensure_ascii=False, indent=2) + "\n")
+        r_p1 = task("prompt", "-Template", "rereview", "-Name", "rr-c1", "-Round", "2", "-Ids", "F1", task_id="T03")
+        self.assertEqual(r_p1.returncode, 0, r_p1.stdout + r_p1.stderr)
+        p1_text = (t3_dir / "prompts" / "rr-c1.md").read_text(encoding="utf-8")
+        self.assertIn(f"上一轮快照 `{base3_sha}`", p1_text)
+        self.assertNotIn(f"上一轮快照 `{r3_1_sha}`", p1_text)
+
+        # 3 snapshots with only invalid review (head=r1) -> skips it and falls back to snaps[-2] (r2).
+        _write_lf(wt3 / "src" / "app.py", "def ok():\n    return 32\n")
+        self.assertEqual(task("snapshot", "-Name", "r2", task_id="T03").returncode, 0)
+        r3_2_sha = _git(wt3, ["rev-parse", "HEAD"], env)
+        r3_2_tree = _git(wt3, ["rev-parse", "HEAD^{tree}"], env)
+        _write_lf(wt3 / "src" / "app.py", "def ok():\n    return 33\n")
+        self.assertEqual(task("snapshot", "-Name", "r3", task_id="T03").returncode, 0)
+        r_p2 = task("prompt", "-Template", "rereview", "-Name", "rr-c2", "-Round", "2", "-Ids", "F1", task_id="T03")
+        self.assertEqual(r_p2.returncode, 0, r_p2.stdout + r_p2.stderr)
+        p2_text = (t3_dir / "prompts" / "rr-c2.md").read_text(encoding="utf-8")
+        self.assertIn(f"上一轮快照 `{r3_2_sha}`", p2_text)
+        self.assertNotIn(f"上一轮快照 `{r3_1_sha}`", p2_text)
+
+        # Valid earlier review (r1) + newer unparseable review (r2) -> skips invalid r2-review, uses r1-review.
+        st3 = json.loads(state3_path.read_text(encoding="utf-8"))
+        st3["orca"]["runs"]["r1-review"]["started"] = "2026-12-03T00:00:00Z"
+        st3["orca"]["runs"]["r2-review"] = {
+            "runner": "codex", "role": "review", "dispatch": "ctx_3_2",
+            "head": r3_2_sha, "tree": r3_2_tree, "started": "bad-ts", "verdict": "NEEDS_CHANGES",
+        }
+        _write_lf(state3_path, json.dumps(st3, ensure_ascii=False, indent=2) + "\n")
+        r_p3 = task("prompt", "-Template", "rereview", "-Name", "rr-c3", "-Round", "3", "-Ids", "F1", task_id="T03")
+        self.assertEqual(r_p3.returncode, 0, r_p3.stdout + r_p3.stderr)
+        p3_text = (t3_dir / "prompts" / "rr-c3.md").read_text(encoding="utf-8")
+        self.assertIn(f"上一轮快照 `{r3_1_sha}`", p3_text)
+        self.assertNotIn(f"上一轮快照 `{r3_2_sha}`", p3_text)
 
 
 if __name__ == "__main__":

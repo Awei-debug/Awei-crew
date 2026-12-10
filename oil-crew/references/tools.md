@@ -9,15 +9,15 @@
 | 命令 | 做什么 |
 |---|---|
 | `start` | 从配置的主分支建分支 `agent/<任务号>` 和工作树 `wt\<任务号>`，记下基线，把任务卡模板复制成 `card.md`，并在同工具目录其他任务中检查基线是否已有合格测试记录，输出 `BASE_TESTED <任务>/<名>` 或 `BASE_UNTESTED` |
-| `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符；`{{PREV}}` 改用最近一次审查（按派发时间）派发时的 `HEAD`，没有审查记录时才退回倒数第二个快照（或 `base`） |
+| `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符；`{{PREV}}` 改用最近一次有效审查（按派发时间，跳过缺少或无法解析 `started` 的记录）派发时的 `HEAD`，没有有效审查记录时才退回倒数第二个快照（或 `base`） |
 | `run` | 经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式）；`-Resume` 续接 `state.json` 里 `sessions[执行器]`；审查时核对提示词含当前完整 `HEAD`（缺则报 `PROMPT_STALE`）；启动 delegate 前先在 `runs.<名>` 记下待收集记录（`runner`、`role`、`head`、`tree`、`started`、`collected_ok=false`），跑完自动 `check` 并写回 `ended`、`seconds`、`collected_ok`、`check` 与 `verdict` |
 | `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接。最终模型不能为空（缺固定配置且未传 `-Model`，或来源记录模型为空时拒绝），审查时核对提示词含当前完整 `HEAD`（缺则报 `PROMPT_STALE`），派发记进 `state.json` 的 `orca.runs.<名>`（含派发时的 `head` 与 `tree`），回执存 `logs\<名>.dispatch.json`。见 `orca.md` |
 | `collect` | Orca 送来 `worker_done` 后运行，报告原文存进 `logs\<名>.md`。审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`。结果（`ended`、`seconds`、`outcome`、审查的 `verdict`、`check`、`collected_ok`）写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回 |
 | `check` | 检查本轮的改动，见下 |
-| `accept` | 记下主控对最晚一次 `NEEDS_CHANGES` 审查的接受：`accept -Name <审查名> -Items <分诊文件>`；要求派发代码树等于当前 `HEAD` 的树、已收集成功、分诊文件存在且在本任务目录内，写入接受时间与相对任务目录的分诊文件路径并输出 `ACCEPTED <审查名>`（不满足输出 `ACCEPT_REFUSED <原因>` 退出码 1） |
+| `accept` | 记下主控对最晚一次 `NEEDS_CHANGES` 审查的接受：`accept -Name <审查名> -Items <分诊文件>`；要求所有审查记录的 `started` 均可解析、派发代码树等于当前 `HEAD` 的树、已收集成功、分诊文件存在且在本任务目录内，写入接受时间与相对任务目录的分诊文件路径并输出 `ACCEPTED <审查名>`（不满足输出 `ACCEPT_REFUSED <原因>` 退出码 1） |
 | `test` | 要求工作树干净且 `HEAD` 在最后快照上（否则拒绝且不写记录），先写入 `result="running"`（含进程号、启动时间、`commit`、`tree`、`command_hash`），在工作树里跑 `crew.json` 配置的 `test_command`，输出进 `logs\<名>.log`，按退出码或 `SUITE` 行汇总打印一行结论和用时，超过 `test_timeout_seconds` 则结束本次启动的整棵进程树并报 `TEST_TIMEOUT`，结束时复查工作树和 `HEAD`（有变化记 `clean=false` 与 `dirty_files`，不能用作门禁）并写回 `state.json` 的 `tests[<名>]` |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，门禁只查主分支、HEAD 和分支，测试改名照常记下 |
-| `squash` | 校验提交说明格式（多行时第二行须为空行）与只读 `check` 后，核对合并门禁（当前代码树和 `command_hash` 上至少有一条干净通过的 `test` 记录，且按派发时间最晚的 `review` 在当前代码树上收集成功且结论为 `PASS` 或已用 `accept` 接受；不满足则输出 `GATE_REFUSED <原因>` 退出码 1，不建 `-wip` 分支），放行先输出 `GATE_OK <审查名> PASS` 或 `GATE_OK <审查名> ACCEPTED <分诊文件>`，再留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；无绕过参数，不自己合并 |
+| `squash` | 校验提交说明格式（多行时第二行须为空行）与只读 `check` 后，核对合并门禁（当前代码树和 `command_hash` 上至少有一条干净通过的 `test` 记录，且所有审查记录的 `started` 均可解析、按派发时间最晚的 `review` 在当前代码树上收集成功且结论为 `PASS` 或已用 `accept` 接受；不满足则输出 `GATE_REFUSED <原因>` 退出码 1，不建 `-wip` 分支），放行先输出 `GATE_OK <审查名> PASS` 或 `GATE_OK <审查名> ACCEPTED <分诊文件>`，再留下备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令；无绕过参数，不自己合并 |
 | `status` | 只读打印卡摘要（base/head/squashed、主分支含未动/已动/已合并、工作树、未提交改动）、派发与测试明细（兼容老文件，每条测试标明 `运行中`/`未完成`/`通过`/`失败`/`超时`/`已过期`/`旧格式`）、一行 `门禁：可合并（依据）` 或 `门禁：不可合并（原因）`（附当前测试命令哈希前 12 位）及 `status.md`「各轮记录」草稿（含非 `succeeded` 的 `outcome`）；不调 Orca、不写文件 |
 
 - `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
@@ -29,7 +29,7 @@
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **状态锁与原子写入：** 写 `state.json` 时先独占打开同目录 `state.json.lock` 再读改写并原子替换（`status` 不加锁）；环境变量 `OIL_CREW_LOCK_WAIT_MS` 可设等锁超时上限（默认 `10000` 毫秒，只用于测试缩短等待）。
 - **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从上一轮快照后起各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从 `{{PREV}}` 之后到当前快照为止各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 | 结论或问题 | 含义 |
 |---|---|
@@ -41,9 +41,9 @@
 | `TEST_TIMEOUT` | `test` 超过 `crew.json` 的 `test_timeout_seconds`，仅结束本次启动的整棵进程树，`tests[<名>]` 记 `passed=false`、`result="timeout"`，退出码 1 |
 | `BASE_TESTED` / `BASE_UNTESTED` | `start` 在同工具目录其他任务里查找基线代码树与当前测试命令哈希均匹配的干净通过记录；找到则输出 `BASE_TESTED <任务>/<名>`，找不到输出 `BASE_UNTESTED` |
 | `PROMPT_STALE` | 角色为 `review` 去 `dispatch` 或 `run` 时（含 `-Resume`），提示词正文里缺少当前 `HEAD` 完整提交号；不派发、不写记录并退出码 1 |
-| `GATE_REFUSED` | `squash` 合并门禁未通过（缺当前代码树和命令哈希上干净通过的 `test`，或最晚派发的 `review` 未收集成功/不是当前树/结论既非 `PASS` 也未被 `accept` 接受；旧格式记录提示重跑 `test`）；不建 `-wip` 分支并退出码 1 |
+| `GATE_REFUSED` | `squash` 合并门禁未通过（缺当前代码树和命令哈希上干净通过的 `test`，存在缺少或无法解析 `started` 的审查记录，或最晚派发的 `review` 未收集成功/不是当前树/结论既非 `PASS` 也未被 `accept` 接受；旧格式记录提示重跑 `test`，审查记录缺/坏 `started` 时在 `state.json` 补上 `started` 再重跑）；不建 `-wip` 分支并退出码 1 |
 | `GATE_OK` | `squash` 合并门禁放行时在 `SQUASHED` 前输出：`GATE_OK <审查名> PASS` 或 `GATE_OK <审查名> ACCEPTED <分诊文件>` |
-| `ACCEPTED` / `ACCEPT_REFUSED` | `accept -Name <审查名> -Items <分诊文件>` 核对最晚审查、`HEAD` 代码树、收集成功、`NEEDS_CHANGES` 与任务目录内分诊文件存在；通过写接受时间与相对路径并输出 `ACCEPTED <审查名>`，不满足输出 `ACCEPT_REFUSED <原因>` 不写记录并退出码 1 |
+| `ACCEPTED` / `ACCEPT_REFUSED` | `accept -Name <审查名> -Items <分诊文件>` 核对所有审查记录均含可解析 `started`、最晚审查、`HEAD` 代码树、收集成功、`NEEDS_CHANGES` 与任务目录内分诊文件存在；通过写接受时间与相对路径并输出 `ACCEPTED <审查名>`，不满足输出 `ACCEPT_REFUSED <原因>` 不写记录并退出码 1（若因审查记录缺或无法解析 `started` 被拒，在 `state.json` 补上 `started` 再重跑） |
 
 ## 项目配置（`crew.json`）
 
