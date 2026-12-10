@@ -2496,12 +2496,13 @@ class CrewTests(unittest.TestCase):
         self.assertIn(f"ended={state['tests']['base']['ended']}", test_lines["base"])
         self.assertIn(state["tests"]["r1"]["summary"], test_lines["r1"])
 
-        # Draft table matches templates/status.md columns and preserves 7 columns despite SUITE '|'
+        # Draft table matches templates/status.md columns and preserves 8 columns despite SUITE '|'
         table_header = _status_template_table_header()
+        self.assertIn("对照", table_header)
         self.assertIn(table_header, lines)
         r1_row = next(line for line in lines if line.startswith("| T01 | r1 |"))
         cells = [c.strip() for c in r1_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells), 7, r1_row)
+        self.assertEqual(len(cells), 8, r1_row)
         self.assertEqual(cells[0], "T01")
         self.assertEqual(cells[1], "r1")
         self.assertEqual(cells[2], f"`{state['snapshots'][0]['sha'][:7]}`")
@@ -2509,15 +2510,17 @@ class CrewTests(unittest.TestCase):
         self.assertRegex(cells[4], r"^CHECK_OK；5/5，\d+s$")
         self.assertEqual(cells[5], f"gpt-6.2-sol xhigh，`ctx_codex`，{state['orca']['runs']['r1-review']['seconds']}：NEEDS_CHANGES")
         self.assertEqual(cells[6], "")
+        self.assertEqual(cells[7], "")
 
         r2_row = next(line for line in lines if line.startswith("| T01 | r2 |"))
         cells_r2 = [c.strip() for c in r2_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells_r2), 7, r2_row)
+        self.assertEqual(len(cells_r2), 8, r2_row)
         self.assertEqual(cells_r2[2], "-")
         self.assertEqual(cells_r2[3], "gemini-4-neon-xhigh，`ctx_antigravity_f`，未 collect")
         self.assertEqual(cells_r2[4], "-")
         self.assertEqual(cells_r2[5], "-")
         self.assertEqual(cells_r2[6], "")
+        self.assertEqual(cells_r2[7], "")
 
         idx_extra = lines.index("非 r<N> 派发：")
         extra_lines = lines[idx_extra + 1:]
@@ -2525,12 +2528,13 @@ class CrewTests(unittest.TestCase):
         self.assertFalse(any("r3.dev" in l for l in extra_lines))
         r3_row = next(line for line in lines if line.startswith("| T01 | r3 |"))
         cells_r3 = [c.strip() for c in r3_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells_r3), 7, r3_row)
+        self.assertEqual(len(cells_r3), 8, r3_row)
         self.assertEqual(cells_r3[2], "-")
         self.assertIn("未 collect", cells_r3[3])
         self.assertRegex(cells_r3[4], r"^-；5/5，\d+s$")
         self.assertEqual(cells_r3[5], "-")
         self.assertEqual(cells_r3[6], "")
+        self.assertEqual(cells_r3[7], "")
 
         # After master moves, squash completes, and worktree is removed
         self.assertEqual(task("snapshot", "-Name", "r2").returncode, 0)
@@ -2607,7 +2611,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn("runner=codex role=- model=- effort=- dispatch=d2 seconds=- outcome=- verdict=- check=- logs\\r1-review.md=不在 未 collect", run_rev_line)
         row = next(l for l in leg_lines if l.startswith("| T02 | r1 |"))
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
-        self.assertEqual(cells, ["T02", "r1", "-", "-，`d1`，-", "-", "-，`d2`，未 collect：-", ""])
+        self.assertEqual(cells, ["T02", "r1", "-", "-，`d1`，-", "-", "-，`d2`，未 collect：-", "", ""])
 
         # F3: r<N> prefix boundary (r1b -> r1, r12 -> r12, review -> non-r<N>)
         t3_dir = tool_dir / "tasks" / "T03"
@@ -2665,8 +2669,13 @@ class CrewTests(unittest.TestCase):
 
         tpl = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8")
         self.assertIn("task.ps1 status", tpl)
+        self.assertIn("对照", tpl)
         self.assertIn("分诊", tpl)
         self.assertIn("`accept` 记录", tpl)
+        self.assertNotIn("默认续接", wf)
+        self.assertIn("开发和审查都可以主动开新会话", wf)
+        self.assertIn("批内改范围（含把开发途中的新需求并入原卡", wf)
+        self.assertNotIn("涨三成", tpl)
 
         triage = (REFERENCES_DIR / "triage.md").read_text(encoding="utf-8")
         self.assertIn("accept", triage)

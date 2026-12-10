@@ -2057,8 +2057,8 @@ try {
         if ($roundNums.Count -gt 0 -or $extraRuns.Count -gt 0) {
             '各轮记录草稿：'
             if ($roundNums.Count -gt 0) {
-                '| 卡 | 轮次 | 快照 | 开发（模型，运行号，秒） | 检查和测试 | 审查（模型，运行号，秒）和结论 | 分诊 |'
-                '|---|---|---|---|---|---|---|'
+                '| 卡 | 轮次 | 快照 | 开发（模型，运行号，秒） | 检查和测试 | 审查（模型，运行号，秒）和结论 | 对照 | 分诊 |'
+                '|---|---|---|---|---|---|---|---|'
                 foreach ($num in $roundNums) {
                     $rb = $roundMap[$num]
                     $rk = $rb.Key
@@ -2084,7 +2084,7 @@ try {
                     $revCell = if ($rb.Revs.Count -gt 0) {
                         (@($rb.Revs | ForEach-Object { Format-DraftRunCell $_.Run $true $_.Collected })) -join '；'
                     } else { '-' }
-                    "| $taskId | $rk | $snapCell | $devCell | $checkTestCell | $revCell |  |"
+                    "| $taskId | $rk | $snapCell | $devCell | $checkTestCell | $revCell |  |  |"
                 }
             }
             if ($extraRuns.Count -gt 0) {
