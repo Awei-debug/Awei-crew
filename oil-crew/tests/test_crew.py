@@ -3542,7 +3542,7 @@ class CrewTests(unittest.TestCase):
 
         # 单独深审没有方案和任务卡时，逐条核对按用户给的验收项，再没有就标不适用
         playbook = (skills / "oil-code-review" / "references" / "review-playbook.md").read_text(encoding="utf-8")
-        self.assertIn("行为和验收：", playbook)
+        self.assertIn("行为、验收和约定的证据：", playbook)
         self.assertIn("无契约，逐条核对不适用", playbook)
 
         # 第 5 个方面保留原有的独立判断点
@@ -3553,13 +3553,76 @@ class CrewTests(unittest.TestCase):
         self.assertIn("复审要开新会话", triage_text)
         self.assertIn("改用 `review` 模板", triage_text)
 
-        # 两个手工模板的注释用带技能名的路径，并标明属于 oil-crew 编排
-        arch_head = (skills / "oil-code-review" / "templates" / "arch-review.md").read_text(encoding="utf-8").splitlines()[0]
-        self.assertIn("（oil-crew 编排时）", arch_head)
+        # 两个手工模板的开头写明两条路径的派发办法，旧的 L3 限制和「方案挑刺」指向已移除
+        arch_text = (skills / "oil-code-review" / "templates" / "arch-review.md").read_text(encoding="utf-8")
+        arch_head = arch_text.splitlines()[0]
+        self.assertIn("oil-crew 编排时", arch_head)
+        self.assertIn("oil-code-review", arch_head)
         self.assertIn("oil-crew\\references\\workflow.md", arch_head)
-        critique_head = (skills / "oil-plan" / "templates" / "critique.md").read_text(encoding="utf-8").splitlines()[0]
-        self.assertIn("（oil-crew 编排时）", critique_head)
-        self.assertIn("oil-crew\\references\\templates.md", critique_head)
+        self.assertIn("里程碑架构审查", arch_head)
+        self.assertIn("怎么跑", arch_head)
+        self.assertNotIn("只用于 L3", arch_head)
+        self.assertNotIn("方案挑刺", arch_head)
+        critique_text = (skills / "oil-plan" / "templates" / "critique.md").read_text(encoding="utf-8")
+        critique_head = critique_text.splitlines()[0]
+        self.assertIn("oil-plan 或 oil-crew 编排时", critique_head)
+        self.assertIn("oil-plan 的挑刺步骤", critique_head)
+        self.assertIn("oil-crew\\references\\orca.md", critique_head)
+        self.assertIn("oil-crew\\references\\tools.md", critique_head)
+        self.assertNotIn("只用于 L3", critique_head)
+        self.assertNotIn("方案挑刺", critique_head)
+        self.assertNotIn("templates.md", critique_head)
+
+        # 挑刺模板报告开头先给五个维度和一行成本判断；oil-crew 才用的附加项写清楚
+        for dim in ("技术正确性", "任务粒度", "人员分工", "测试经济性", "实施顺序"):
+            self.assertIn(dim, critique_text, dim)
+        self.assertIn("对方案成本的判断", critique_text)
+        self.assertIn("由 oil-crew 填写时的附加项", critique_text)
+        self.assertIn("「不适用」或「证据不足」", critique_text)
+
+        # F1：L2 方案在对话里，模板不能只认规格和任务卡
+        self.assertIn("方案定稿、给用户看之前", critique_head)
+        self.assertNotIn("规格和全部任务卡写好后", critique_head)
+        self.assertIn("方案：<方案正文，或规格路径>", critique_text)
+        self.assertIn("规格：<规格路径，没有就删掉这一行>", critique_text)
+        self.assertIn("任务卡：<各卡路径，没有就删掉这一行>", critique_text)
+        self.assertNotIn("复核里程碑 <里程碑> 的规格和任务卡", critique_text)
+
+        # F6：成本判断先看整份方案，再说偏重的卡
+        self.assertIn("整份方案的成本", critique_text)
+        self.assertIn("主要成本来自哪里", critique_text)
+
+        # F2：架构审查模板不再给相对路径，改为让填写方给绝对路径或原文；单独使用指向 SKILL.md 第 3 节
+        self.assertIn("`standard.md` 的绝对路径", arch_text)
+        self.assertNotIn("`references/standard.md`「首审」，这里不重复", arch_text)
+        self.assertIn("SKILL.md` 第 3 节", arch_head)
+        self.assertIn("oil-delegate --role review", arch_head)
+        self.assertIn("workflow.md", arch_head)
+
+        # F3、F5：独立深审提示词点名深度；方案范围的证据有地方填
+        self.assertIn("深度：深审（定义见随附审查标准的【审查深度】）", playbook)
+        self.assertIn("行为、验收和约定的证据", playbook)
+        self.assertNotIn("- 行为和验收：", playbook)
+
+        # F4：测试副作用改回读写；第 4 个方面按【测试的定义】看
+        self.assertIn("测试读写用户目录或真实配置、数据", standard_text)
+        self.assertIn("测试副作用按【测试的定义】看", standard_text)
+        self.assertNotIn("按第 1 个方面的定义看", standard_text)
+
+        # 测试口径和两档只在 standard.md 定义，另外两份引用它；卡模板引用两档定义
+        self.assertIn("【审查深度】", standard_text)
+        self.assertIn("反事实问法", standard_text)
+        self.assertIn("测试经济性", standard_text)
+        self.assertIn("任务卡「交付证据」", standard_text)
+        self.assertIn("「普通」只在编排方", (skills / "oil-code-review" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("standard.md", (TEMPLATES_DIR / "task-card.md").read_text(encoding="utf-8"))
+        # 架构审查一段不再指向已移走的「方案挑刺」
+        self.assertNotIn("跑法同方案挑刺", (REFERENCES_DIR / "templates.md").read_text(encoding="utf-8"))
+        for rel in ("references/review-playbook.md", "templates/arch-review.md"):
+            text = (skills / "oil-code-review" / rel).read_text(encoding="utf-8")
+            self.assertIn("standard.md", text, rel)
+            self.assertNotIn("断言的是 mock 自己返回的东西", text, rel)
+            self.assertNotIn("抢焦点", text, rel)
 
     def test_status_draft_test_cell_failed_and_multiple_runs(self):
         base = self.make_temp_dir()
