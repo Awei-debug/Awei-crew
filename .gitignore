@@ -1,7 +1,8 @@
-# 只纳入 oil-* 技能；archify、synced 等其他内容不进本仓库
+# 只纳入 oil-* 技能和本仓库的开发测试工具 tools/；archify、synced 等其他内容不进本仓库
 /*
 !/.gitignore
 !/.gitattributes
 !/oil-*/
+!/tools/
 __pycache__/
 *.py[cod]
