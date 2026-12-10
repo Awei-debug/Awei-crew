@@ -3490,15 +3490,33 @@ class CrewTests(unittest.TestCase):
                 self.assertTrue(target.is_file(), f"{doc.name} 提到的模板 {m.group(1)} 不存在：{target}")
                 found += 1
         self.assertGreaterEqual(found, 4)
-        # templates.md 的小节标题里写了名字的模板（如 `critique.md`、`arch-review.md`）要能在某个技能的 templates\ 下找到，且只在一处
-        names = set()
+        # templates.md 的「全部模板」表每个模板一行；表里的模板要能在某个技能的 templates\ 下找到，且只在一处
+        names = []
+        in_table = False
         for ln in (REFERENCES_DIR / "templates.md").read_text(encoding="utf-8").splitlines():
-            if ln.startswith("## "):
-                names.update(re.findall(r"（`([\w-]+\.md)`）", ln))
+            if ln.strip() == "| 模板 | 用途 | 阶段 |":
+                in_table = True
+                continue
+            if not in_table:
+                continue
+            if not ln.startswith("|"):
+                break
+            cell = ln.split("|")[1].strip()
+            if set(cell) == {"-"}:
+                continue
+            table_match = re.fullmatch(r"`([\w.-]+\.md)`", cell)
+            self.assertIsNotNone(table_match, f"templates.md 的模板表每行第一列只写模板名：{ln}")
+            names.append(table_match.group(1))
+        # 每个模板只占一行，不能靠重复行凑数
+        self.assertEqual(len(names), len(set(names)), f"templates.md 的模板表有重复行：{names}")
+        names = set(names)
         self.assertGreaterEqual(len(names), 7)
         for name in sorted(names):
             hits = list(skills_dir.glob(f"oil-*/templates/{name}"))
             self.assertEqual(len(hits), 1, f"模板 {name} 应只在一个技能的 templates 下，实际：{hits}")
+        # 表里覆盖本技能的模板和表里点名的两个兄弟技能模板：新增或移走的模板都要在这一处体现
+        expected = {p.name for p in TEMPLATES_DIR.glob("*.md")} | {"critique.md", "arch-review.md"}
+        self.assertEqual(names, expected)
         # 两个移走的模板不再留在 oil-crew 里
         self.assertFalse((TEMPLATES_DIR / "arch-review.md").exists())
         self.assertFalse((TEMPLATES_DIR / "critique.md").exists())
