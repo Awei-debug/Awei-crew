@@ -635,14 +635,26 @@ class CrewTests(unittest.TestCase):
             env_missing,
         )
         self.assertEqual(res_miss.returncode, 0, res_miss.stdout + res_miss.stderr)
-        for tag in ("MISSING python", "MISSING repo_git", "MISSING oil-delegate", "MISSING agy", "MISSING codex"):
+        for tag in ("MISSING python", "MISSING repo_git", "MISSING oil-delegate", "MISSING oil-code-review", "MISSING agy", "MISSING codex"):
             self.assertIn(tag, res_miss.stdout)
+        self.assertIn("找不到 " + str(home / ".claude" / "skills" / "oil-code-review"), res_miss.stdout)
+        self.assertIn("缺少 references\\standard.md", res_miss.stdout)
 
         # Now provide isolated oil-delegate, git repo, and dummy agy/codex shims on PATH (never invoked).
         repo = base / "real_repo"
         self.init_git_repo(repo, env=env_missing)
         dlg_script = home / ".claude" / "skills" / "oil-delegate" / "scripts" / "delegate.py"
         _write_lf(dlg_script, "# stub\n")
+        # oil-delegate alone is not enough: oil-code-review is reported on its own, in the same shape.
+        res_no_review = _run_pwsh(
+            INIT_PS1,
+            ["-Root", str(tool_dir), "-Repo", str(repo), "-Python", sys.executable, "-DryRun"],
+            base,
+            env_missing,
+        )
+        self.assertIn("MISSING oil-code-review", res_no_review.stdout)
+        self.assertNotIn("MISSING oil-delegate", res_no_review.stdout)
+        _write_lf(home / ".claude" / "skills" / "oil-code-review" / "references" / "standard.md", "# stub\n")
         shims = base / "shims"
         shims.mkdir()
         _write_lf(shims / "agy.cmd", "@echo off\nexit /b 99\n")
@@ -670,6 +682,7 @@ class CrewTests(unittest.TestCase):
 
         dlg_script = home / ".claude" / "skills" / "oil-delegate" / "scripts" / "delegate.py"
         _write_lf(dlg_script, "# stub\n")
+        _write_lf(home / ".claude" / "skills" / "oil-code-review" / "references" / "standard.md", "# stub\n")
         shims = base / "shims"
         shims.mkdir()
         _write_lf(shims / "agy.cmd", "@echo off\nexit /b 99\n")
@@ -3465,6 +3478,34 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(len(table_cmds), len(set(table_cmds)))
         self.assertEqual(set(validate_cmds), set(table_cmds))
 
+    def test_docs_cross_template_paths_exist(self):
+        skills_dir = SKILL_DIR.parent
+        docs = [SKILL_DIR / "SKILL.md", *sorted(REFERENCES_DIR.rglob("*.md"))]
+        found = 0
+        for doc in docs:
+            text = doc.read_text(encoding="utf-8")
+            for m in re.finditer(r"`((?:oil-[a-z-]+[\\/])?templates[\\/][\w.-]+\.md)`", text):
+                path = m.group(1).replace("\\", "/")
+                target = skills_dir / path if path.startswith("oil-") else SKILL_DIR / path
+                self.assertTrue(target.is_file(), f"{doc.name} 提到的模板 {m.group(1)} 不存在：{target}")
+                found += 1
+        self.assertGreaterEqual(found, 4)
+        # templates.md 的小节标题里写了名字的模板（如 `critique.md`、`arch-review.md`）要能在某个技能的 templates\ 下找到，且只在一处
+        names = set()
+        for ln in (REFERENCES_DIR / "templates.md").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("## "):
+                names.update(re.findall(r"（`([\w-]+\.md)`）", ln))
+        self.assertGreaterEqual(len(names), 7)
+        for name in sorted(names):
+            hits = list(skills_dir.glob(f"oil-*/templates/{name}"))
+            self.assertEqual(len(hits), 1, f"模板 {name} 应只在一个技能的 templates 下，实际：{hits}")
+        # 两个移走的模板不再留在 oil-crew 里
+        self.assertFalse((TEMPLATES_DIR / "arch-review.md").exists())
+        self.assertFalse((TEMPLATES_DIR / "critique.md").exists())
+        self.assertTrue((skills_dir / "oil-code-review" / "templates" / "arch-review.md").is_file())
+        self.assertTrue((skills_dir / "oil-plan" / "templates" / "critique.md").is_file())
+        self.assertTrue((skills_dir / "oil-code-review" / "references" / "standard.md").is_file())
+
     def test_status_draft_test_cell_failed_and_multiple_runs(self):
         base = self.make_temp_dir()
         home = base / "home"
@@ -3619,6 +3660,128 @@ class CrewTests(unittest.TestCase):
         r_sess_ok = run_parse(session_id="sess-expected", resume_session="sess-expected")
         self.assertEqual(r_sess_ok.returncode, 0, r_sess_ok.stdout + r_sess_ok.stderr)
         self.assertEqual(r_sess_ok.stdout.strip().splitlines()[-1], "RUN_OK")
+
+    GOLDEN_SHAS = {
+        "base": "0123456789abcdef0123456789abcdef01234567",
+        "r1": "1111111111111111111111111111111111111111",
+        "r2": "2222222222222222222222222222222222222222",
+        "r3": "3333333333333333333333333333333333333333",
+    }
+    GOLDEN_ROOT_TOKEN = "<TOOL_ROOT>"
+
+    def make_prompt_fixture(self) -> tuple[Path, Path, dict[str, str]]:
+        """固定数据的工具目录：只有 crew.json、state.json、card.md，prompt 不碰 git，所以不建仓库。"""
+        base = self.make_temp_dir()
+        tool_dir = base / "crew"
+        t1_dir = tool_dir / "tasks" / "T01"
+        shas = self.GOLDEN_SHAS
+        _write_lf(
+            tool_dir / "crew.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "repo": str(base / "repo"),
+                    "main_branch": "master",
+                    "python": sys.executable,
+                    "test_command": "echo ok",
+                    "rules": "工作树里的 `{{WT}}\\AGENTS.md`",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+        state = {
+            "task": "T01",
+            "base": shas["base"],
+            "head": shas["r3"],
+            "snapshots": [
+                {"name": "r1", "sha": shas["r1"], "renamed": ["TEST_RENAMED tests/a.py：去掉 test_old_a；新增 test_new_a；旧断言 3 行都在"]},
+                {"name": "r2", "sha": shas["r2"], "renamed": ["TEST_RENAMED tests/b.py：去掉 test_old_b；新增 无；旧断言 2 行都在"]},
+                {"name": "r3", "sha": shas["r3"], "renamed": ["TEST_RENAMED tests/c.py：去掉 {{OLD_C}}；新增 test_new_c；旧断言 1 行都在"]},
+            ],
+            "sessions": {},
+        }
+        _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
+        (t1_dir / "prompts").mkdir()
+        _write_lf(
+            t1_dir / "card.md",
+            "# T01：固定卡\n\n字面量：{{WT}} {{CARD}} $1 $& `$HOME`\n\n- 第一条行为\n- 第二条行为\n\n```allow\nsrc/*\n```\n",
+        )
+        return base, tool_dir, _clean_env(base / "home")
+
+    def render_prompt_golden(self) -> dict[str, bytes]:
+        """生成首审和复审提示词。工作树路径里有每次不同的临时工具目录，比对前只把它换成固定记号，其余字节原样。"""
+        base, tool_dir, env = self.make_prompt_fixture()
+        t1_dir = tool_dir / "tasks" / "T01"
+        extra = "主控已核对：{{HEAD}} $1 $& `x`"
+        cases = {
+            "review": ["-Extra", extra],
+            "rereview": ["-Round", "2", "-Ids", "F1,F3", "-Extra", extra],
+        }
+        root = str(tool_dir).encode("utf-8")
+        rendered: dict[str, bytes] = {}
+        for tpl, args in cases.items():
+            res = _run_pwsh(
+                TASK_PS1,
+                ["prompt", "-Task", "T01", "-Root", str(tool_dir), "-Template", tpl, "-Name", f"golden-{tpl}", *args],
+                base, env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            raw = (t1_dir / "prompts" / f"golden-{tpl}.md").read_bytes()
+            self.assertIn(root, raw, tpl)
+            rendered[tpl] = raw.replace(root, self.GOLDEN_ROOT_TOKEN.encode("utf-8"))
+            self.assertNotIn(str(base).encode("utf-8"), rendered[tpl], tpl)
+        return rendered
+
+    def test_prompt_golden_review_and_rereview_bytes(self):
+        # 标准答案是搬家前生成的；改审查标准后它们的 diff 就是提示词到底改了什么，有意改动时重新生成这两个文件。
+        rendered = self.render_prompt_golden()
+        for tpl in ("review", "rereview"):
+            golden = (SKILL_DIR / "tests" / f"prompt_golden_{tpl}.md").read_bytes()
+            self.assertEqual(rendered[tpl].decode("utf-8"), golden.decode("utf-8"), tpl)
+            self.assertEqual(rendered[tpl], golden, tpl)
+
+    def test_prompt_standard_missing_file_section_and_literal_text(self):
+        base, tool_dir, env = self.make_prompt_fixture()
+        t1_dir = tool_dir / "tasks" / "T01"
+        skills = base / "skills"
+        (skills / "oil-crew" / "scripts").mkdir(parents=True)
+        (skills / "oil-crew" / "templates").mkdir(parents=True)
+        task_ps1 = skills / "oil-crew" / "scripts" / "task.ps1"
+        shutil.copy2(TASK_PS1, task_ps1)
+        for tpl in ("review", "rereview"):
+            shutil.copy2(TEMPLATES_DIR / f"{tpl}.md", skills / "oil-crew" / "templates" / f"{tpl}.md")
+        standard = skills / "oil-code-review" / "references" / "standard.md"
+
+        def prompt(tpl: str, name: str) -> subprocess.CompletedProcess[str]:
+            extra = ["-Round", "2", "-Ids", "F1"] if tpl == "rereview" else []
+            return _run_pwsh(
+                task_ps1, ["prompt", "-Task", "T01", "-Root", str(tool_dir), "-Template", tpl, "-Name", name, *extra], base, env,
+            )
+
+        # 找不到 standard.md：报错并点名这个文件，不写提示词
+        r_none = prompt("review", "m1")
+        self.assertNotEqual(r_none.returncode, 0, r_none.stdout + r_none.stderr)
+        self.assertIn(str(standard), r_none.stdout + r_none.stderr)
+        self.assertFalse((t1_dir / "prompts" / "m1.md").exists())
+
+        # 文件在但缺对应的一节：同样点名文件和节，不写提示词
+        _write_lf(standard, "# 审查标准\n\n## 复审\n\n只有复审。\n")
+        r_sec = prompt("review", "m2")
+        self.assertNotEqual(r_sec.returncode, 0, r_sec.stdout + r_sec.stderr)
+        self.assertIn(str(standard), r_sec.stdout + r_sec.stderr)
+        self.assertIn("首审", r_sec.stdout + r_sec.stderr)
+        self.assertFalse((t1_dir / "prompts" / "m2.md").exists())
+
+        # 标准里的 {{...}}、$ 开头的字符都按字面量原样进入提示词，节内容首尾的空行不进提示词
+        first = "【标准】字面量 {{WT}} {{CARD}} {{UNKNOWN}} $1 $& $$ `n\n\n第二段 ${x}"
+        second = "复审字面量 {{N}} {{IDS}} $1 $&"
+        _write_lf(standard, f"# 审查标准\n\n简介\n\n## 首审\n\n{first}\n\n## 复审\n\n{second}\n")
+        for tpl, section in (("review", first), ("rereview", second)):
+            res = prompt(tpl, f"lit-{tpl}")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            text = (t1_dir / "prompts" / f"lit-{tpl}.md").read_text(encoding="utf-8")
+            self.assertIn(section + "要用 `worker_done`", text, tpl)
 
     def test_prompt_single_pass_and_validation_errors(self):
         tool_dir, _, task = self.make_orca_fixture()

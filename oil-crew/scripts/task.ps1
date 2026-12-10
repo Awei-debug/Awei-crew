@@ -2,7 +2,8 @@
 # 用法：pwsh -NoProfile -File <oil-crew>\scripts\task.ps1 <命令> -Task <任务号> [-Root <工具目录>] [参数]
 #   start     从主分支建分支 agent/<任务号> 和工作树 wt\<任务号>，记下基线，把任务卡模板复制成 tasks\<任务号>\card.md
 #   prompt    -Template <模板名> -Name <名> [-Round <轮次>] [-Ids <问题编号>] [-Extra <补充说明>] [-Items <问题清单文件>]
-#             用技能里 templates\<模板名>.md 生成 tasks\<任务号>\prompts\<名>.md；RULES TASK WT BRANCH BASE HEAD PREV CARD 自动填
+#             用技能里 templates\<模板名>.md 生成 tasks\<任务号>\prompts\<名>.md；RULES TASK WT BRANCH BASE HEAD PREV CARD 自动填；
+#             STANDARD_REVIEW、STANDARD_REREVIEW 把兄弟技能 oil-code-review 的 references\standard.md 的「首审」「复审」一节原文内联进来
 #   run       -Runner agy|codex [-Role dev|review] -Name <名> [-PromptFile <文件>] [-Resume] [-GuardMinutes <分钟>]
 #             经 run-delegate.ps1 调用（dev 写，review 只读；不给 -Role 时 agy=dev、codex=review），提示词默认是 prompts\<名>.md；
 #             -Resume 续接 state.json 里记下的同一 Runner 的会话；跑完自动做 check
@@ -70,6 +71,8 @@ $Root       = Resolve-Abs $Root $origCwd
 $crewFile   = Join-Path $Root 'crew.json'
 $skillRoot  = Split-Path -Parent $PSScriptRoot
 $templates  = Join-Path $skillRoot 'templates'
+$standardFile = Join-Path (Split-Path -Parent $skillRoot) 'oil-code-review\references\standard.md'
+$standardSections = [ordered]@{ STANDARD_REVIEW = '首审'; STANDARD_REREVIEW = '复审' }
 $wt         = Join-Path $Root "wt\$Task"
 $dir        = Join-Path $Root "tasks\$Task"
 $branch     = "agent/$Task"
@@ -93,6 +96,16 @@ function Need([string]$Value, [string]$What) { if (-not $Value) { throw "$Comman
 function Get-Role([string]$RunnerName, [string]$Explicit) {
     if ($Explicit) { return $Explicit }
     if ($RunnerName -eq 'codex') { 'review' } else { 'dev' }
+}
+
+# 审查标准按二级标题取一节原文，去掉首尾空行；文件或这一节不在就报错，不生成残缺的提示词。
+function Get-StandardSection([string]$Heading) {
+    if (-not (Test-Path -LiteralPath $standardFile -PathType Leaf)) { throw "找不到审查标准 $standardFile（模板要内联它的「$Heading」一节）" }
+    $std = Get-Content -LiteralPath $standardFile -Raw -Encoding utf8
+    $m = [regex]::Match($std, '(?ms)^## ' + [regex]::Escape($Heading) + '[ \t]*\r?\n(.*?)(?=^## |\z)')
+    $body = if ($m.Success) { $m.Groups[1].Value.Trim([char[]]"`r`n") } else { '' }
+    if (-not $body) { throw "审查标准 $standardFile 里没有「$Heading」一节，或这一节是空的" }
+    $body
 }
 
 function Get-PromptPath {
@@ -1178,6 +1191,9 @@ try {
             TASK = $Task; WT = $wt; BRANCH = $branch; BASE = $s.base; HEAD = $s.head
             PREV = $prevSha
             N = $Round; IDS = $Ids; EXTRA = $Extra; RENAMED_TESTS = $renamedSection
+        }
+        foreach ($k in $standardSections.Keys) {
+            if ($text.Contains("{{$k}}")) { $values[$k] = Get-StandardSection $standardSections[$k] }
         }
         if ($text.Contains('{{CARD}}')) {
             if (-not (Test-Path -LiteralPath $card)) { throw "模板要用任务卡，但没有 $card" }

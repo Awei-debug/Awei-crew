@@ -28,8 +28,8 @@
 - **测试超时：** 主控在后台跑 `test` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒），避免外层提前中断；超时后仅结束本次 `test` 启动的整棵进程树，打印 `TEST_TIMEOUT wall=<秒>s（日志 <路径>）` 并退出码 1，`tests[<名>]` 记 `passed=false`、`result="timeout"`。`test` 正常结束时，测试命令留在后台的子孙进程也会被结束。
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **状态锁与原子写入：** 写 `state.json` 时先独占打开同目录 `state.json.lock` 再读改写并原子替换（`status` 不加锁）；环境变量 `OIL_CREW_LOCK_WAIT_MS` 可设等锁超时上限（默认 `10000` 毫秒，只用于测试缩短等待）。
-- **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`critique`、`arch-review` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从 `{{PREV}}` 之后到当前快照为止各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **模板：** `prompt -Template` 用的是卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`。`oil-plan\templates\critique.md`、`oil-code-review\templates\arch-review.md` 由主控复制后手工填；`task-card` 由 `start` 复制成 `card.md`；`status` 是批次状态的起头。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules` 字段，说明先读哪份规则文件，内可引用 `{{WT}}`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`STANDARD_REVIEW`、`STANDARD_REREVIEW`（只给 `review`、`rereview` 用：把兄弟技能 `oil-code-review\references\standard.md` 的「首审」「复审」一节原文内联，找不到文件或这一节时报错、不写提示词）、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从 `{{PREV}}` 之后到当前快照为止各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 | 结论或问题 | 含义 |
 |---|---|
@@ -74,7 +74,7 @@ pwsh -NoProfile -File <oil-crew>\scripts\init.ps1 -Root <工具目录> -Repo <�
 
 - 创建工具目录及 `tasks\`、`wt\`、`oil-delegate\`，写入 `crew.json` 和 `oil-delegate\config.json`（固定 `enabled_runners`、`runner_models`、`runner_efforts`、`roles`）。
 - 已有目录和文件不覆盖，重复运行只补缺项；`-DryRun` 只列出要建、要写的项，不写任何文件或目录。
-- 检查本机前提（只检查，不安装，不改 `AGENTS.md`），每缺一项打印一行 `MISSING ...`：pwsh 7、Python 3.10+、git、仓库是 git 仓库、`~/.claude/skills/oil-delegate`、`agy`、`codex`。
+- 检查本机前提（只检查，不安装，不改 `AGENTS.md`），每缺一项打印一行 `MISSING ...`：pwsh 7、Python 3.10+、git、仓库是 git 仓库、`~/.claude/skills/oil-delegate`、`~/.claude/skills/oil-code-review`（`prompt` 要读它的 `references\standard.md`）、`agy`、`codex`。
 
 ## `check` 查什么
 

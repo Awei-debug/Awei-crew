@@ -38,7 +38,7 @@
 
 - **什么时候做：** 本批的卡都合并之后、写验收清单之前。里程碑大改了一个子系统，或者两张以上的卡改了同一个文件，就做；零散修补的里程碑不做，在 `status.md` 里写一句理由。
 - **谁来审：** 必须没参与写这部分代码、开新会话、全程只读、按代码和客观证据下结论。满足这些之后，综合看实际的架构审查经验（`agents.md` 的选人小结）、厂商独立和订阅额度（Claude worker 和主控共用一份，`agents.md`「怎么选人」第 3 条），第三家厂商不是绝对优先；在 `status.md` 记一句选择理由。架构审查只出建议、不挡合并，所以厂商独立可以这样放宽；逐卡审查的跨厂商要求不变。
-- **怎么跑：** 把 `templates\arch-review.md` 复制到里程碑目录填好，在 Orca 里派一个只读 worker（`orca.md` 的「卡流程外的 worker」）；没有 Orca 时用 `run-delegate.ps1 -Runner <审查执行器> -Mode read`。跑完看一眼 `git status`，确认仓库没被改。报告存成里程碑目录的 `arch-review-report.md`。审查员占着的工作树，等报告存好、worker 释放后再删。
+- **怎么跑：** 把 `oil-code-review\templates\arch-review.md`（兄弟技能目录里）复制到里程碑目录填好，在 Orca 里派一个只读 worker（`orca.md` 的「卡流程外的 worker」）；没有 Orca 时用 `run-delegate.ps1 -Runner <审查执行器> -Mode read`。跑完看一眼 `git status`，确认仓库没被改。报告存成里程碑目录的 `arch-review-report.md`。审查员占着的工作树，等报告存好、worker 释放后再删。
 - **同时审测试：** 逐卡审查只看各卡新增的测试，看不出整批测试攒下来的问题。模板里的「测试审查」一节找三类：
   - 死测试；
   - 关键场景照样覆盖前提下可以简化的测试；

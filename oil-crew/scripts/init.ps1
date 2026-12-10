@@ -236,6 +236,11 @@ try {
     if (-not (Test-Path -LiteralPath $delegateEntry -PathType Leaf)) {
         $missing.Add("MISSING oil-delegate：找不到 $delegateSkill（缺少 scripts\delegate.py）")
     }
+    $reviewSkill = Join-Path $env:USERPROFILE '.claude\skills\oil-code-review'
+    $reviewStandard = Join-Path $reviewSkill 'references\standard.md'
+    if (-not (Test-Path -LiteralPath $reviewStandard -PathType Leaf)) {
+        $missing.Add("MISSING oil-code-review：找不到 $reviewSkill（缺少 references\standard.md）")
+    }
     if (-not (Get-Command -Name 'agy' -ErrorAction SilentlyContinue)) {
         $missing.Add('MISSING agy：PATH 上找不到 agy')
     }

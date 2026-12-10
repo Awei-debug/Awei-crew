@@ -11,7 +11,7 @@
 | `wt\<任务号>\` | 这个任务的 git 工作树 |
 | `oil-delegate\` | oil-delegate 的 `config.json`（固定执行器、角色、模型和推理强度）和运行记录 `runs\` |
 
-脚本和模板只在本技能里，不复制进工具目录：技能升级，所有项目跟着升级。
+脚本和模板留在技能目录里（审查标准和 `arch-review` 在 oil-code-review，`critique` 在 oil-plan，其余在本技能），不复制进工具目录：技能升级，所有项目跟着升级。
 
 | 一个任务的目录 | 内容 |
 |---|---|
@@ -34,7 +34,7 @@
 
 1. 问清仓库路径、工具目录、测试命令、规则说明；先运行 `pwsh -NoProfile -File <oil-crew>\scripts\init.ps1 -Root <工具目录> -Repo <仓库> ... -DryRun` 列出要建的目录和要写的文件，用户确认后去掉 `-DryRun` 执行。已有的文件不覆盖，重复运行只补缺的。
 2. `init.ps1` 会建工具目录、`tasks\`、`wt\`、`oil-delegate\`，写入 `crew.json` 和 `oil-delegate\config.json`，**不修改仓库里的 `AGENTS.md`**。
-3. 核对 `init.ps1` 打印的前提检查结果（**只检查，不安装**）：pwsh 7、Python 3、git、仓库是 git 仓库、`~/.claude/skills/oil-delegate`、`agy` 和 `codex` 能否找到。
+3. 核对 `init.ps1` 打印的前提检查结果（**只检查，不安装**）：pwsh 7、Python 3、git、仓库是 git 仓库、`~/.claude/skills/oil-delegate`、`~/.claude/skills/oil-code-review`（`prompt` 要读它的 `references\standard.md`）、`agy` 和 `codex` 能否找到。
 4. 主控按下面「`AGENTS.md` 写什么」在仓库的 `AGENTS.md` 里补充一节「多 Agent 任务」（写明本项目用 oil-crew，以及本项目和通用流程不同的地方）。
 5. 先确认测试不改已跟踪的文件（`task.ps1 test` 结束时每次都会自动核对工作树，有变化会记 `clean=false`、不能用作门禁）。第一张卡挑小的，主控全程盯着，跑完看各步的耗时和日志。顺了再给批次授权。
 
