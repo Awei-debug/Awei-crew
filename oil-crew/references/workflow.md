@@ -58,17 +58,17 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
   → PASS 或分诊后由主控 accept → squash（核对门禁）→ 快进合并
 ```
 
-| 步骤 | 命令 | 主控要做的 |
-|---|---|---|
-| 开工 | `start`，填好 `card.md`；报 `BASE_UNTESTED` 时跑 `test -Name base` | `start` 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md` 记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`） |
-| 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
-| 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，再 `snapshot -Name r1 -Force`；否则直接 `snapshot -Name r1` | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容（测试数、本批归档位置）只写进记录文件，批末再改 |
-| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review` | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把两次结果写进 `status.md`，不调大超时，也不当回归交返修 |
-| 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>` | 按 `triage.md` 处理，不修的理由写进 `status.md`。分诊后没有要修的（且无 P0）由主控 `accept`，不为拿一个 `PASS` 回去找审查员；有 P0 时停下交给用户 |
-| 返修与快照 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`snapshot -Name r2`（需同步 `AGENTS.md` 时先改再用 `-Force`） | 返修后有新快照，必须重新用 `prompt` 生成复审提示词；拿旧提示词派会被 `PROMPT_STALE` 拒掉 |
-| 测试与复审 | 先 `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`、`dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`，再把 `test -Name r2` 放后台；两边都结束后 `collect -Name r2-rereview` | 启动前核对提示词里真的带上了分诊说明。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起 |
-| 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | `squash` 自动核对门禁（当前代码树和命令哈希上有干净通过的 `test`，且最晚一次审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`；不满足报 `GATE_REFUSED` 退出，放行输出 `GATE_OK`）。有批次授权就直接合并，没有就先问用户 |
-| 记录 | 从 `status` 的草稿抄一行进 `status.md`、补上「对照」和「分诊」，再改「当前」 | 每卡收尾时按「逐卡对照」填对照列；用 `accept` 合并的卡，写明接受了哪次审查、剩下哪些条目和理由 |
+| 步骤       | 命令                                                                                                                                                                                                                                      | 主控要做的                                                                                                                                                                                                                      |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 开工       | `start`，填好 `card.md`；报 `BASE_UNTESTED` 时跑 `test -Name base`                                                                                                                                                                        | `start` 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md` 记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`）                                             |
+| 开发       | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev`                                                                                                        | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生                                                                                                                             |
+| 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，再 `snapshot -Name r1 -Force`；否则直接 `snapshot -Name r1`                                                                                                                                           | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容（测试数、本批归档位置）只写进记录文件，批末再改                                       |
+| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review`                                                           | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把两次结果写进 `status.md`，不调大超时，也不当回归交返修                                           |
+| 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>`                                                                                                      | 按 `triage.md` 处理，不修的理由写进 `status.md`。分诊后没有要修的（且无 P0）由主控 `accept`，不为拿一个 `PASS` 回去找审查员；有 P0 时停下交给用户                                                                               |
+| 返修与快照 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`snapshot -Name r2`（需同步 `AGENTS.md` 时先改再用 `-Force`）           | 返修后有新快照，必须重新用 `prompt` 生成复审提示词；拿旧提示词派会被 `PROMPT_STALE` 拒掉                                                                                                                                        |
+| 测试与复审 | 先 `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`、`dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`，再把 `test -Name r2` 放后台；两边都结束后 `collect -Name r2-rereview` | 启动前核对提示词里真的带上了分诊说明。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起                                                                                                                    |
+| 合并       | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并                                                                                                                                                             | `squash` 自动核对门禁（当前代码树和命令哈希上有干净通过的 `test`，且最晚一次审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`；不满足报 `GATE_REFUSED` 退出，放行输出 `GATE_OK`）。有批次授权就直接合并，没有就先问用户 |
+| 记录       | 从 `status` 的草稿抄一行进 `status.md`、补上「对照」和「分诊」，再改「当前」                                                                                                                                                              | 每卡收尾时按「逐卡对照」填对照列；用 `accept` 合并的卡，写明接受了哪次审查、剩下哪些条目和理由                                                                                                                                  |
 
 **并行时的规矩：**
 - `test` 和审查两边都没结束前，主控不改工作树。
@@ -94,14 +94,14 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
 
 ## 会话
 
-| 情况 | 开发 | 审查 |
-|---|---|---|
-| 同一张卡返修 | 续接（`-Resume`） | 复审续接 |
-| 同一里程碑的下一张卡，执行器、角色、模型、推理强度都不变 | 派前主控选续接（`-ResumeFrom <上一张卡>`）或开新会话 | 首审开新会话 |
-| 执行器、角色、模型或推理强度有变化 | 受影响的角色开新会话 | 受影响的角色开新会话 |
-| 换里程碑或子系统 | 开新会话 | 开新会话 |
+| 情况                                                     | 开发                                                                             | 审查                 |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------- | -------------------- |
+| 同一张卡返修                                             | 续接（`-Resume`）                                                                | 复审续接             |
+| 同一里程碑的下一张卡，执行器、角色、模型、推理强度都不变 | 同子系统且已有上下文仍然有用时，优先续（`-ResumeFrom <上一张卡>`）；否则开新会话 | 首审开新会话         |
+| 执行器、角色、模型或推理强度有变化                       | 受影响的角色开新会话                                                             | 受影响的角色开新会话 |
+| 换里程碑或子系统                                         | 开新会话                                                                         | 开新会话             |
 
-- **跨卡开发不设默认：** 派之前主控决定续接还是开新会话，在计划或 `status.md` 写一句理由。续接的理由：改同一段代码，会话里有这张卡要用的上下文；开新会话的理由：换了模块，会话已经很长，或者出过异常。
+- **跨卡开发优先复用有效上下文：** 同一里程碑内，同模型开发者继续处理相同或相关模块时，原则上续接原会话，充分利用已有的代码理解和任务上下文。主控在每张卡派发前动态判断：若模块关联性低、历史上下文已失去价值、会话过长或出现异常，或根据任务难度和实际表现需要更换开发者，则开新会话。不为复用会话而维持不合理的人员分工，也不无故放弃仍有价值的上下文。
 - 上下文明显被污染、会话出过异常时，开发和审查都可以主动开新会话，同卡返修、复审也一样。
 - 脚本已核对续接来源的角色、模型和推理强度。遇到 `RESUME_REFUSED`，按提示决定是否开新会话或沿用来源模型。
 - 跨卡续接时，`dispatch` 自动在原提示词前加工作树说明。`collect` 会核对开发报告里的 Git 根目录，并检查还在的旧工作树有无改动。
