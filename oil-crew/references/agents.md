@@ -18,7 +18,7 @@
 
 - **执行器**是 `task.ps1 -Runner` 能调的 CLI，目前只有 `agy` 和 `codex`。主控是 Claude Code 本身，不经 Runner 派发；卡流程外的 Claude worker（设计原型、架构审查）直接在 Orca 里派。
 - **默认的模型和推理强度**固定在项目的 `oil-delegate\config.json`（`runner_models`、`runner_efforts`）。agy 的强度通常写在模型 ID 里（如 `gemini-4-hydrogen-xhigh`）。
-- 当前能派的：agy → Gemini 4 Hydrogen / Neon（Google），codex → GPT-6.2 Sol（OpenAI）。
+- 当前能派的：agy → Gemini 4 Hydrogen / Neon（Google），codex → GPT-6.2 Sol、GPT-6.3 Astra（OpenAI；Astra 只当过一次审查员，证据见知识库的模型证据）。
 - 要加第三个执行器，得改 `task.ps1` 的 `-Runner` 和 `parse_run.py`，单独立项。
 
 ## 硬约束（先于选人）
