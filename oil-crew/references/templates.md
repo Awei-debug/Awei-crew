@@ -1,6 +1,6 @@
 # 模板
 
-模板在本技能和兄弟技能的 `templates\`：`oil-plan\templates\critique.md`、`oil-code-review\templates\arch-review.md` 在兄弟技能，其余在本技能。规则都在 `AGENTS.md`，任务细节都在卡里，所以提示词只需要说"这一轮做什么、做完怎么汇报"。下面只记每个模板的用途和用它的阶段，怎么跑、什么时候跑见 `workflow.md` 和 `tools.md`。
+模板在本技能和兄弟技能的 `templates\`：`oil-plan\templates\critique.md`、`oil-code-review\templates\arch-review.md` 在兄弟技能，其余在本技能。规则都在 `AGENTS.md`，任务细节都在卡里，所以提示词只说"这一轮做什么、做完怎么汇报"。下面只记每个模板的用途和阶段，怎么跑、什么时候跑见 `workflow.md` 和 `tools.md`。
 
 ## 任务卡（`task-card.md`）
 

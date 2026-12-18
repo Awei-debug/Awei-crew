@@ -25,7 +25,7 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 
 `run` 一条命令做完的事，在 Orca 下拆成两条，中间隔着一次唤醒：
 
-1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。模型和强度取 `-Model` / `-Effort`，没传用 `oil-delegate\config.json` 的固定值。报 `PROMPT_STALE`（提示词里没有当前 `HEAD` 完整提交号）时：有新快照就重新生成提示词；同一快照上手写的提示词，补上完整提交号再派，不重新生成（会丢掉原来的比较基线）。报 `DISPATCH_FAILED` 不要换名字重试，按回执 `logs\<名>.dispatch.json` 里的 Orca 提示处理。
+1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。模型和强度取 `-Model` / `-Effort`，没传用 `oil-delegate\config.json` 的固定值。报 `PROMPT_STALE`（提示词里没有当前 `HEAD` 完整提交号）时，不要往旧提示词里补提交号，先看 `state.json` 里最近一次审查记录的 `head`：和当前 `HEAD` 不同，或者还没有审查记录，就用 `prompt` 重新生成；相同就用原提示词重派（重新生成会丢掉原来的比较基线）。手写的续接短提示词漏了提交号的，重写时补全，比较范围照抄原提示词。报 `DISPATCH_FAILED` 不要换名字重试，按回执 `logs\<名>.dispatch.json` 里的 Orca 提示处理。
 2. **结束本轮**，等 Orca 唤醒，不轮询。审查与 `test` 同时跑时，两边都结束前不改工作树（`workflow.md`「任务」）。
 3. **收到 `worker_done`：** 跑 `task.ps1 collect -Name <名>`（审查与 `test` 并行时等 `test` 也结束）。它选好报告存进 `logs\<名>.md` 并自动 `check`（审查用只读模式），异常时打印结论：`REVIEW_VERDICT_CONFLICT` 按下面「审查结论冲突的恢复」；`REVIEW_VERDICT_MISSING` 时 agy 从终端翻（见下），codex 按「取报告」从会话日志取；打印了 transcript 被截断的 `NOTE`、而存下的只是摘要时，也按「取报告」取全文。通过后，开发照 `workflow.md` 按需同步 `AGENTS.md` 并 `snapshot`，再先 `prompt`、`dispatch` 审查后把 `test` 放后台；审查照 `workflow.md` 分诊与收口。
    - **审查结论冲突的恢复：** 两条路：

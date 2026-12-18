@@ -1,6 +1,6 @@
 # 项目开发约定（oil-dev）格式与生成指南
 
-本文配合 `oil-govern` 使用。开发约定是写在目标仓库 `AGENTS.md` 里的一个小节，把整套流程每一步都要用到的事实固定下来：快测怎么跑、合并前跑什么、哪些目录高风险、哪些目录不能手改。写好之后，`oil-explore`、`oil-plan`、`oil-code-review` 会直接读取，不用每次重新猜。
+本文配合 `oil-govern` 使用。开发约定是目标仓库 `AGENTS.md` 里的一个小节，固定整套流程每一步都要用到的事实：快测怎么跑、合并前跑什么、哪些目录高风险、哪些目录不能手改。`oil-explore`、`oil-plan`、`oil-code-review` 会直接读取。
 
 ## 1. 格式
 
@@ -8,6 +8,8 @@
 
 ```markdown
 ## 开发约定（oil-dev）
+
+各层测试什么时候跑，见 oil-govern 的 `references/governance-guide.md` 第 2 节。
 
 - 静态检查：`ruff check .`、`mypy src`
 - 快测：`pytest tests/{target} -q`
@@ -17,7 +19,7 @@
 - 禁改：`vendor/`、`src/generated/**`
 ```
 
-前四个条目对应 [测试分层](governance-guide.md#2-测试治理快慢分层控频瘦身与隔离安全) 的四层。各层什么时候跑、谁来跑，以那里为准，这一节只写命令。
+前四个条目对应 [测试分层](governance-guide.md#2-测试治理快慢分层控频瘦身与隔离安全) 的四层。各层什么时候跑、谁来跑，以那里为准，这一节只写命令和开头那句引用。
 
 | 条目 | 英文写法 | 测试分层 | 含义 | 必填 |
 | --- | --- | --- | --- | --- |

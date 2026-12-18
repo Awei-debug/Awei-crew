@@ -43,7 +43,7 @@ metadata:
 
 ### 1. Onboarding 与 runner 选择
 
-未完成 onboarding 时，显式传入 `--runner <已安装名称或别名>` 会直接执行该 CLI（不写 `config.json`、不阻塞在首次引导）；只有省略 `--runner` 的首次默认委托才会返回 `NEEDS_ONBOARDING`。已完成 onboarding 后，显式点名未启用的 runner 仍会报错拒绝，不会静默替换。
+未完成 onboarding 时，显式传入 `--runner <已安装名称或别名>` 会直接执行该 CLI（不写 `config.json`、不进首次引导）；只有省略 `--runner` 的首次默认委托才会返回 `NEEDS_ONBOARDING`。已完成 onboarding 后，点名未启用的 runner 会报错拒绝，不会静默替换。
 
 收到 `NEEDS_ONBOARDING` 或用户要求配置启用池与默认项时：
 
@@ -74,7 +74,7 @@ DELEGATE config --set-bin <runner>=<可执行文件绝对路径>
 - 默认省略 `--mode`，使用 `write` 和各 CLI 的最高权限；分析、探索和评审也不自动降级。
 - 只有用户明确要求只读、plan 或限制权限时才使用 `--mode read`；按读类角色委托时由角色自动只读。Kimi 的非交互模式自带 auto 权限，不能保证只读，因此拒绝 read，不伪装支持。
 - 默认使用当前工作目录，跨项目时显式指定 `--workspace`。
-- 用户点名模型或思考强度时：先运行 `DELEGATE models --runner <名称> --json` 查看该 CLI 的真实模型列表，把口语名称（如“Gemini 4 Carbon”）匹配为真实 ID 后传 `--model <id>`（需单独覆盖思考强度时传 `--effort <level>`；`agy` 模型 ID 已含档位后缀时直接传完整 ID）。若返回 `NO_MODEL_LIST_COMMAND`，仅在用户已给精确 ID 或官方文档可核实时传 `--model`，口语简称无法确认时先问用户，不猜测 ID；返回 `MODEL_FLAG_UNSUPPORTED`（如 `dsh`）或不支持 `--effort` 时如实说明。优先级：`--model` / `--effort` > `config` 默认值 > CLI 自身默认。
+- 用户点名模型或思考强度时：先运行 `DELEGATE models --runner <名称> --json` 查看真实模型列表，把口语名称（如“Gemini 4 Carbon”）匹配为真实 ID 后传 `--model <id>`（单独覆盖思考强度时传 `--effort <level>`；`agy` 模型 ID 已含档位后缀时直接传完整 ID）。返回 `NO_MODEL_LIST_COMMAND` 时，仅在用户已给精确 ID 或官方文档可核实时传 `--model`，口语简称无法确认就先问用户，不猜测 ID；返回 `MODEL_FLAG_UNSUPPORTED`（如 `dsh`）或不支持 `--effort` 时如实说明。优先级：`--model` / `--effort` > `config` 默认值 > CLI 自身默认。
 - 调用：
 
 ```text
