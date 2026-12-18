@@ -25,28 +25,28 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 
 `run` 一条命令做完的事，在 Orca 下拆成两条，中间隔着一次唤醒：
 
-1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。审查角色（含 `-Resume`）会先核对提示词包含当前完整 `HEAD`，缺则报 `PROMPT_STALE` 退出；通过 HEAD、工作树检查后，新会话用 `ORCA orchestration worker-start` 派发（agy 用 agent `antigravity`，codex 用 `codex`）。模型和推理强度取 `-Model` / `-Effort` 或 `oil-delegate\config.json` 的固定值。dispatch id、角色、模型、强度及派发时的 `head`/`tree` 记进 `state.json`，回执存 `logs\<名>.dispatch.json`。`DISPATCH_FAILED` 时不要换个名字重试，按回执里的 Orca 提示处理。
-2. **结束本轮**，等 Orca 唤醒，不轮询（审查与 `task.ps1 test` 同时跑时，两边都没结束前不改工作树，等两边都结束后再 `collect` 审查，见 `workflow.md`「任务」）。
-3. **收到 `worker_done`：** `task.ps1 collect -Name <名>`（审查与 `test` 并行时等 `test` 也结束再跑）。它把报告原文存进 `logs\<名>.md`：agy 取 `worker_done` 正文（它的 transcript 最后一段只是摘要）；codex 开发角色取 transcript 最后一段 assistant 文本和 `worker_done` 正文里较长的那个；codex 审查角色会先核对选中的 transcript 最后一段是否被 Orca 截断（只看这一段文本本身是否以 `… (truncated)` 结尾，不看整页 `warnings`），被截断时不当报告候选，改用 `worker_done` 正文并输出 `NOTE`（若 `worker_done` 也读不出结论，照旧报 `REVIEW_VERDICT_MISSING`，完整报告按下面「取报告」从 codex 会话日志取）。未截断时从两份各自最后一行读 `PASS` 或 `NEEDS_CHANGES`：两份都有结论且相同取较长的那份；只有一份读得出结论就用那一份；两份都有结论且不同时判失败（`collected_ok=false`），输出点名两边结论，两份原文分别存在 `logs\<名>.transcript.md` 和 `logs\<名>.worker_done.md`（路径写在输出里），门禁因此拒收。所以审查模板都要求正文写完整报告。之后自动 `check`（审查用只读模式）；开发照 `workflow.md` 按需同步 `AGENTS.md` 并 `snapshot`，再先 `prompt`、`dispatch` 审查后把 `test` 放后台，审查照 `workflow.md` 分诊与收口。
-   - **审查结论冲突的恢复：** 有两条已有路径：
-     1. 续接同一审查会话：写一份短提示词（须包含当前 `HEAD` 完整提交号），要求它重交完整报告、最后一行写结论；运行 `task.ps1 dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <文件> -Resume`，再 `task.ps1 collect -Name <新名>`（`orca orchestration send` 会生成新的 `follow_up` dispatch id，不能沿用旧名字重收集）。
-     2. 在同一快照上用原提示词另派一次审查：`task.ps1 dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <原提示词>`（HEAD 没变不会被 `PROMPT_STALE` 拒绝，也能保留原来的比较基线和分诊说明；有新快照时才重新用 `task.ps1 prompt` 生成提示词）。原提示词是 `rereview` 时它依赖续接，用第 1 条；要开新会话按 `triage.md` 的「复审要开新会话」改用 `review` 模板。
+1. **派发：** `task.ps1 dispatch -Runner agy|codex [-Role dev|review] -Name <名>`。模型和强度取 `-Model` / `-Effort`，没传用 `oil-delegate\config.json` 的固定值。报 `PROMPT_STALE` 就重新生成提示词；报 `DISPATCH_FAILED` 不要换名字重试，按回执 `logs\<名>.dispatch.json` 里的 Orca 提示处理。
+2. **结束本轮**，等 Orca 唤醒，不轮询。审查与 `test` 同时跑时，两边都结束前不改工作树（`workflow.md`「任务」）。
+3. **收到 `worker_done`：** 跑 `task.ps1 collect -Name <名>`（审查与 `test` 并行时等 `test` 也结束）。它选好报告存进 `logs\<名>.md` 并自动 `check`（审查用只读模式），异常时打印结论：`REVIEW_VERDICT_CONFLICT` 按下面「审查结论冲突的恢复」；`REVIEW_VERDICT_MISSING` 时 agy 从终端翻（见下），codex 按「取报告」从会话日志取。通过后，开发照 `workflow.md` 按需同步 `AGENTS.md` 并 `snapshot`，再先 `prompt`、`dispatch` 审查后把 `test` 放后台；审查照 `workflow.md` 分诊与收口。
+   - **审查结论冲突的恢复：** 两条路：
+     1. 续接同一审查会话：写一份短提示词（须包含当前 `HEAD` 完整提交号），要求它重交完整报告、最后一行写结论；运行 `task.ps1 dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <文件> -Resume`，再 `task.ps1 collect -Name <新名>`（续接会生成新的 dispatch id，不能沿用旧名字重收集）。
+     2. 在同一快照上用原提示词另派一次审查：`task.ps1 dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <原提示词>`，规矩见 `workflow.md`「并行时的规矩」。原提示词是 `rereview` 时它依赖续接，用第 1 条；要开新会话按 `triage.md` 的「复审要开新会话」。
      - 同名重跑 `collect -Name <原名>` 只适合 `worker_done` 没变、只是 `transcript` 当时还在变的情形。
    - agy 只交了摘要、`collect` 报 `REVIEW_VERDICT_MISSING` 时，用 `ORCA terminal read --terminal <句柄> --cursor <oldestCursor> --limit 2000` 从终端翻出完整报告（agy 改成 structured 模式后这条还能不能用【待核验】）。
-   - `worker-read` 遇到 `source_changed`（Orca 读 codex transcript 时它正好在变）：`collect` 会丢掉前一次读到的分页、不带旧游标自动从头重读一次；第二次仍失败才报错（报第二次的实际错误，不一定还是 `source_changed`；若仍为 `source_changed`，再重跑 `collect` 即可）。
+   - 报 `source_changed`（读 transcript 时它正好在变）：`collect` 已自动重读过一次，再跑一次 `collect` 即可。
 4. **收到 `escalation`**（没交 `worker_done` 就停了，`collect` 会打印 `COLLECT_PENDING`）：按 Orca 指南看 `worker-show`，不自行重试，报告用户。Orca 没有 delegate 那样的运行超时。
 5. **worker 提问：** 能从任务卡答的直接答，否则问用户。
 
-两个执行器在 Orca 里的样子：agy 是本机的 `%LOCALAPPDATA%\agy\bin\agy.exe`，以 structured 模式启动（`agy.exe acp --process-per-session`），命令行不带模型；codex 以 structured 模式启动 npm 版的 `codex app-server`。核对实际用的模型：agy 看 `~\.gemini\antigravity-cli\brain\<会话>\.system_generated\logs\transcript.jsonl` 里的 `"model"` 字段（文件内容里出现的模型名不算），codex 看会话日志；续接的回执里不带模型。
+核对实际用的模型：agy 看 `~\.gemini\antigravity-cli\brain\<会话>\.system_generated\logs\transcript.jsonl` 里的 `"model"` 字段（文件内容里出现的模型名不算），codex 看会话日志（`~\.codex\sessions\`，见「取报告」）。agy 的命令行不带模型，续接的回执里也不带。
 
 ## 续接
 
-- 返修、复审加 `-Resume`。脚本按执行器取 `orca.last` 指向的 `orca.runs` 记录，核对角色、模型和强度后用 `ORCA orchestration send`。缺少记录、字段缺失或值不一致时返回 `RESUME_REFUSED`，由主控决定是否去掉续接参数开新会话。只有模型不一致时，可按提示用 `-Model` 指定来源模型。
-- 已结束的 worker 收到后，Orca 给一个新的 dispatch id（`follow_up`），`dispatch` 会记下它，下一轮续接就用它。会话是接上的：agy 带 `--conversation <第一轮的会话 id>` 重启，codex 用回同一个终端，worker 退出、终端被释放后也一样。
+- 返修、复审加 `-Resume`。脚本核对来源记录的角色、模型和强度，缺记录或对不上报 `RESUME_REFUSED`：由主控决定是否去掉续接参数开新会话；只有模型不一致时，可按提示用 `-Model` 沿用来源模型。
+- worker 已结束、终端已释放也能续接，会话是接上的；新的 dispatch id 由脚本记下，下一轮就用它。
 - 首审开新的审查 worker（不加 `-Resume`），不复用开发的。
-- `dispatch -ResumeFrom <上一张卡>` 用于跨卡开发续接，从来源卡的 `state.json` 取记录并按同样规则核对。脚本自动在原提示词前加说明，要求 worker 先进入新工作树、停止修改旧工作树，并提醒行号可能漂移。发出的正文存到 `logs\<名>.sent.md`。Orca 回执的工作区仍可能显示上一张卡的路径。
-- `collect` 核对开发报告开头的 Git 根目录，并检查仍存在的旧工作树的 `git status --porcelain`。跨卡报告缺 Git 根目录时会打印提示。结论见 `tools.md`。
-- **主控上下文压缩或换了会话后，** 派发会被拒（`consumer_fenced: worker-start needs the coordinator bound to the Run`）：新会话没绑定 Run。用 `ORCA orchestration run-use --id <run>` 重新绑定（run 号在之前的回执里，`run-current` 为空就是没绑），再用 `request-show --request <回执里的请求 id>` 确认被拒的那次没有生效。`dispatch` 不让同名回执重来，把失败的回执改名留下再重派。完整的恢复步骤见 `workflow.md` 的「恢复」。
+- 跨卡开发续接用 `dispatch -ResumeFrom <上一张卡>`，按同样规则核对来源。脚本自动在原提示词前加工作树说明（先进新工作树、不再改旧工作树、行号可能漂移），发出的正文存 `logs\<名>.sent.md`。Orca 回执的工作区仍可能显示上一张卡的路径。
+- `collect` 核对开发报告开头的 Git 根目录，并检查仍存在的旧工作树有没有改动；跨卡报告缺 Git 根目录时只打印提示。结论见 `tools.md`。
+- **主控上下文压缩或换了会话后，** 派发会被拒（`consumer_fenced`），因为新会话没绑定 Run（`run-current` 为空就是没绑）：先 `ORCA orchestration run-use --id <run>`（run 号在之前的回执里），再用 `request-show --request <回执里的请求 id>` 确认被拒的那次没生效，把失败的回执改名留下（`dispatch` 不让同名回执重来），重新派。完整步骤见 `workflow.md` 的「恢复」。
 
 ### 找回别的会话开的 Agent
 
@@ -71,13 +71,13 @@ Orca 是默认的派发路径。流程、门禁、分诊、git 按 `workflow.md`
 ## 卡流程外的 worker
 
 技术分析、方案挑刺、架构审查、设计原型这类不经 `task.ps1` 的 worker：
-- 直接 `worker-start`，不写 `state.json`；提示词和报告都存进对应的任务或里程碑目录。agy 的推理强度写在模型 ID 里（如 `--model gemini-4-neon-xhigh`），不另传 `--effort`，传了会被拒。
-- **取报告：** agy 的完整报告就是 `worker_done` 的正文，用 `ORCA orchestration inbox --run <run> --full --json` 读，按 `sequence` 取这个 dispatch 的最后一条 `worker_done`（run 号在 `worker-start` 的回执里）；codex 先看 `worker_done` 正文，模板都要求在那里写完整报告。正文只是摘要时：Orca 会截断过长的 transcript 文本（回执 `warnings` 里写 `Oversized transcript text was clipped.`），完整报告要去 `~\.codex\sessions\<年>\<月>\<日>\rollout-*.jsonl` 里找，取 `task_complete` 那条记录的 `last_agent_message`；这条记录会比 `worker_done` 晚几十秒才写入。存好后 `ORCA orchestration worker-release --dispatch <dispatch>`；还要续接复审的，等复审完再释放。
+- 直接 `ORCA orchestration worker-start`，不写 `state.json`；提示词和报告都存进对应的任务或里程碑目录。`--agent` 写 `antigravity`（agy）或 `codex`；agy 的推理强度写在模型 ID 里（如 `--model gemini-4-neon-xhigh`），不另传 `--effort`，传了会被拒。
+- **取报告：** 完整报告在 `worker_done` 正文里：`ORCA orchestration inbox --run <run> --full --json`，按 `sequence` 取这个 dispatch 的最后一条 `worker_done`（run 号在 `worker-start` 的回执里）。codex 的正文只是摘要时，去 `~\.codex\sessions\<年>\<月>\<日>\rollout-*.jsonl` 取 `task_complete` 的 `last_agent_message`（比 `worker_done` 晚几十秒写入）。存好后 `ORCA orchestration worker-release --dispatch <dispatch>`；还要续接复审的，等复审完再释放。
 - 跑完看一眼 `git status`，确认仓库没被改。
 
 ## 只读审查
 
-Orca 没有沙箱参数，codex worker 按用户自己的设置运行。工作树被标成受信任（见「前提」），codex 对受信任项目默认可以写工作区，所以要当作能写文件。只读靠模板里的【只读】要求，审查后用 `check -ReadOnly` 兜底；改了就退回快照，这一轮作废。
+Orca 没有沙箱参数，codex 对受信任的工作树（见「前提」）默认可写，所以审查 worker 一律当作能写文件：只读靠模板里的【只读】要求，审查后用 `check -ReadOnly` 兜底；改了就退回快照，这一轮作废。
 
 ## 显示
 
