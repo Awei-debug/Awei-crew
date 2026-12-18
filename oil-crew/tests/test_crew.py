@@ -3596,14 +3596,18 @@ class CrewTests(unittest.TestCase):
             self.assertIn(dim, critique_text, dim)
         self.assertIn("对方案成本的判断", critique_text)
         self.assertIn("由 oil-crew 填写时的附加项", critique_text)
-        self.assertIn("「不适用」或「证据不足」", critique_text)
+        # 缺材料时的口径：不适用就标明，证据不足不硬判；只有关键材料缺失才要求补充
+        self.assertIn("不适用的维度或核对项直接标记「不适用」", critique_text)
+        self.assertIn("证据不足不硬判", critique_text)
+        self.assertIn("非关键材料缺失不阻断审查", critique_text)
+        self.assertIn("关键材料缺失导致方案可行性、正确性或硬性约束无法判断时，应明确要求补充", critique_text)
 
         # F1：L2 方案在对话里，模板不能只认规格和任务卡
         self.assertIn("方案定稿、给用户看之前", critique_head)
         self.assertNotIn("规格和全部任务卡写好后", critique_head)
-        self.assertIn("方案：<方案正文，或规格路径>", critique_text)
-        self.assertIn("规格：<规格路径，没有就删掉这一行>", critique_text)
-        self.assertIn("任务卡：<各卡路径，没有就删掉这一行>", critique_text)
+        self.assertIn("方案：<方案正文或规格路径>", critique_text)
+        self.assertIn("规格：<规格路径，没有或与方案重复则删掉>", critique_text)
+        self.assertIn("任务卡：<各卡路径，没有则删掉>", critique_text)
         self.assertNotIn("复核里程碑 <里程碑> 的规格和任务卡", critique_text)
 
         # F6：成本判断先看整份方案，再说偏重的卡
