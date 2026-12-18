@@ -9,7 +9,7 @@
 | 命令 | 做什么 |
 |---|---|
 | `start` | 从配置的主分支建分支 `agent/<任务号>` 和工作树 `wt\<任务号>`，记下基线，把任务卡模板复制成 `card.md`，并输出基线有没有测过（`BASE_TESTED` / `BASE_UNTESTED`，见下表） |
-| `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符；`{{PREV}}` 用最近一次有效审查派发时的 `HEAD`，没有有效审查记录时退回倒数第二个快照（或 `base`） |
+| `prompt` | 用技能的 `templates\<模板>.md` 生成 `prompts\<名>.md`，自动填入占位符；`{{PREV}}` 用最近一次有效审查（按派发时间，跳过缺少或无法解析 `started` 的记录）派发时的 `HEAD`，没有有效审查记录时退回倒数第二个快照（或 `base`） |
 | `run` | 没有 Orca 时的回退：经 `run-delegate.ps1` 调用开发（写模式）或审查（只读模式），跑完自动 `check`，结果记进 `runs.<名>`；`-Resume` 续接；审查同样核对 `PROMPT_STALE` |
 | `dispatch` | 用 Orca 开新会话，或用 `-Resume` / `-ResumeFrom <任务号>` 核对来源后续接；派发记进 `orca.runs.<名>`，回执存 `logs\<名>.dispatch.json`；审查时核对 `PROMPT_STALE`。见 `orca.md` |
 | `collect` | Orca 送来 `worker_done` 后运行：报告原文存进 `logs\<名>.md`；审查读结论并用只读模式 `check`，开发核对工作树并按任务卡范围 `check`；结果写回 `orca.runs[<名>]`。还没交回时打印 `COLLECT_PENDING`，不写回。异常怎么恢复见 `orca.md` |
@@ -17,12 +17,12 @@
 | `accept` | 记下主控对最晚一次 `NEEDS_CHANGES` 审查的接受：`accept -Name <审查名> -Items <分诊文件>`。条件：这次审查按派发时间最晚、已收集成功、派发时的代码树等于当前 `HEAD` 的树；`HEAD` 在最后快照上；所有审查记录的 `started` 都能解析；分诊文件存在且在本任务目录内 |
 | `test` | 在工作树里跑 `crew.json` 的 `test_command`，输出进 `logs\<名>.log`，打印一行结论和用时，结果写进 `state.json` 的 `tests[<名>]`。开跑要求工作树干净、`HEAD` 在最后快照上，否则拒绝且不写记录；结束时工作树或 `HEAD` 有变化记 `clean=false` 与 `dirty_files`，不能用作门禁 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，门禁只查主分支、HEAD 和分支，测试改名照常记下 |
-| `squash` | 先过只读 `check` 并核对合并门禁：当前代码树和测试命令上至少有一条干净通过的 `test`；按派发时间最晚的审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`。放行后留备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令。不自己合并，没有绕过参数；提交说明有多行时第二行须为空行 |
+| `squash` | 先过只读 `check` 并核对合并门禁：当前代码树和测试命令上至少有一条干净通过的 `test`；所有审查记录的 `started` 都能解析；按派发时间最晚的审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`。放行后留备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令。不自己合并，没有绕过参数；提交说明有多行时第二行须为空行 |
 | `status` | 只读打印卡摘要、派发与测试明细（每条测试标明 `运行中`/`未完成`/`通过`/`失败`/`超时`/`已过期`/`旧格式`）、一行 `门禁：可合并（依据）` 或 `门禁：不可合并（原因）`，以及 `status.md`「各轮记录」草稿；不调 Orca、不写文件 |
 
 - `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
 - `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`、`-ResumeFrom <任务号>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值，最终模型不能为空；`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时 `-Model` 和 `-Effort` 只参与来源比对。`run` 等其他命令传这三个参数会报错。
-- **运行记录：** `dispatch` 写进 `state.json` 的 `orca.runs.<名>`，`run` 写进 `runs.<名>`，在 `accept`、`squash` 门禁与 `status` 中一视同仁。`model` 一定有值（更早的旧记录可能是空串），`effort` 没有固定值也没传时记空串。续接时沿用来源记录的模型和强度，`resumed_from` 记来源卡号，跨卡时 `old_worktree` 记旧工作树。
+- **运行记录：** `dispatch` 写进 `state.json` 的 `orca.runs.<名>`，`run` 写进 `runs.<名>`，在 `accept`、`squash` 门禁与 `status` 中一视同仁。`model` 一定有值（更早的旧记录可能是空串），`effort` 没有固定值也没传时记空串。续接时沿用来源记录的模型和强度，`resumed_from` 记来源卡号，跨卡时 `old_worktree` 记旧工作树，随后同卡续接时沿用该值。
 - **测试命令哈希与基线：** `command_hash` 只算 `crew.json` 原始的 `test_command` 与 `python` 字段，不含它调用的外部测试入口脚本。这类脚本改过后，下一张卡 `start` 时主控不认 `BASE_TESTED`，照样跑 `test -Name base`。
 - **输出：** 除 `status` 外，每个命令只打印结论，细节写进 `logs\` 和 `checks\`。
 - **测试超时：** 主控在后台跑 `test` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒），避免外层提前中断。`test` 正常结束时，测试命令留在后台的子孙进程也会被结束。
