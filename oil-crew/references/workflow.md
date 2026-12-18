@@ -69,7 +69,7 @@ start → round.ps1 dev -Round 1 → collect →（有新模块或新约定时�
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | `squash` 自动核对门禁（条件见 `tools.md`），不满足报 `GATE_REFUSED`。有批次授权就直接合并，没有就先问用户 |
 | 记录 | 更新 `status.md` 的「当前」；有决定、例外或对照超门槛时在「决定和例外」记一行 | 各卡进度不手抄，要看用 `task.ps1 status -Task '<卡1>,<卡2>,...'`；`accept` 接受的审查与分诊文件已由脚本自动带出 |
 
-**特殊情况才用单条 `task.ps1` 子命令：** 重派审查、换人、开新审查会话、冲突恢复、没有 Orca 的 `run` 回退（按 `tools.md` 的「回退」传参），以及 `round.ps1` 停在「快照」提示开发收集未通过时手工 `snapshot -Name r<N> -Force`。
+**特殊情况才用单条 `task.ps1` 子命令：** 重派审查、换人、开新审查会话、冲突恢复、没有 Orca 的 `run` 回退（按 `tools.md` 的「回退」传参），以及 `round.ps1` 停下时提示里给出的命令。
 
 **并行时的规矩：**
 - 后台 `round.ps1 review` 在跑时，收集只由它做，主控被唤醒后不手工 `collect`、`accept`；要接管，先停掉后台命令，确认它和测试的进程都退出了。
@@ -114,7 +114,7 @@ start → round.ps1 dev -Round 1 → collect →（有新模块或新约定时�
 1. 读批次 `status.md` 的「当前」（需要了解已定事项或例外时再看「决定和例外」）。
 2. 先跑 `task.ps1 status`（加 `-Task '<卡1>,<卡2>,...'`）一次看整批进度、未合并卡的门禁和未收集/未结束派发（报告已存、状态没写的按提示用同一个名字重跑 `collect`）；整批输出不含 `base` 这类不按轮次起名的测试，要看就查单卡 `task.ps1 status -Task <卡号>`。
 3. `ORCA orchestration run-current` 看当前会话有没有绑定 Orca run；为空就 `run-use --id <run>`（多卡时 run 号在整批 `status` 的「未收集」行或末尾的「最近 Orca run」行里；整批只有一张卡时单卡 `status` 不打印 Orca run，从 `state.json` 的 `orca.runs` 或派发回执里取），见 `orca.md` 的「续接」。
-4. 对没 `collect` 的派发跑 `collect`，只限 Orca 的「未收集」派发（审查记录等同一快照的 `test` 结束后再 `collect`，开发记录照旧）；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。不经 Orca 的 `source=run` 派发不用 `collect`，等命令自己结束。
+4. 对没 `collect` 的派发跑 `collect`。先看后台 `round.ps1 review` 还在不在跑（换了会话就查 pwsh 进程的命令行）：在跑就把审查留给它收，要接管按「并行时的规矩」先停掉它。只限 Orca 的「未收集」派发（审查记录等同一快照的 `test` 结束后再 `collect`，开发记录照旧）；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。不经 Orca 的 `source=run` 派发不用 `collect`，等命令自己结束。
 
 - 暂停（额度、等用户决定）时，在「当前」写一行等什么、从什么时候开始，在「决定和例外」记一行；恢复后在收尾的复盘数里记恢复用了多久。
 - 状态对不上（`state.json`、`status.md`、git 三者说法不一）时，以 git 和 `state.json` 为准，先核实再动手。
@@ -146,7 +146,7 @@ start → round.ps1 dev -Round 1 → collect →（有新模块或新约定时�
 人工验收清单：
 - **开头：** 版本（提交号）、用哪个程序、能直接复制的启动命令、测试数据在哪。
 - **「自动测试已经覆盖，不用再查」：** 列出已经自动测过的内容。
-- **每张卡 3–5 项：** 只留机器测不了的，比如观感、手感、多步操作；每项写清楚怎么做、应该看到什么。
+- **每张卡 3–5 项：** 只留机器测不了的，比如观感、手感、多步操作；写给 Agent 读的规则和文档不列；每项写清楚怎么做、应该看到什么。
 - **焦点检查一项**（有界面的项目）：主控跑测试期间，有没有测试窗口跳到前台打断用户。
 - **「已知情况，不用报」：** 已知的小问题和遗留。
 - **结果行：** 先写"待验收"，验收后改成"通过"，记下日期和清理情况。

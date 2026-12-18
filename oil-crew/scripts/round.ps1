@@ -368,11 +368,19 @@ try {
                                 $dChk = Get-DictField $dObj 'check' ''
                                 $dOut = Get-DictField $dObj 'outcome' ''
                                 $dOutOk = ($devInfo.Latest.Source -ne 'orca') -or ($dOut -ceq 'succeeded')
-                                if (-not $dCollected -or -not $dCollOk -or ($dChk -cne 'CHECK_OK') -or -not $dOutOk) {
+                                if (-not $dCollected) {
+                                    $todo = if ($devInfo.Latest.Source -eq 'orca') {
+                                        "先运行 task.ps1 collect -Task $Task -Name $dName（COLLECT_PENDING 说明开发还没交回，等交回再收），通过后重跑本命令"
+                                    } else {
+                                        '它不经 Orca，等那条 run 命令自己结束后重跑本命令'
+                                    }
+                                    Set-Stop '快照' "最后一次开发派发 $dName 还没收集；$todo" 1
+                                    $proceed = $false
+                                } elseif (-not $dCollOk -or ($dChk -cne 'CHECK_OK') -or -not $dOutOk) {
                                     $oShow = if ($dOut) { $dOut } else { '-' }
                                     $cShow = if ($dChk) { $dChk } else { '-' }
                                     $okShow = if ($dObj.Contains('collected_ok')) { [string]$dObj['collected_ok'] } else { '-' }
-                                    Set-Stop '快照' "最后一次开发派发 $dName 尚未收集或收集未通过（outcome=$oShow check=$cShow collected_ok=$okShow）；核实后手工运行 task.ps1 snapshot -Task $Task -Name $roundTag -Force，再重跑本命令" 1
+                                    Set-Stop '快照' "最后一次开发派发 $dName 收集未通过（outcome=$oShow check=$cShow collected_ok=$okShow）；先按 checks\$dName.txt 和 logs\ 下同名文件里的原因处理，Orca 派发的处理后同名重跑 collect 复查；核实改动确实该保留时，才手工运行 task.ps1 snapshot -Task $Task -Name $roundTag -Force，再重跑本命令" 1
                                     $proceed = $false
                                 }
                             }

@@ -474,6 +474,9 @@ class RoundTests(unittest.TestCase):
             "ended": "2026-12-01T00:01:00Z", "outcome": "succeeded",
             "check": "CHECK_FAILED 1", "collected_ok": False,
         })
+        st_uncol_run = json.loads(json.dumps(st_uncol))
+        st_uncol_run["runs"] = {"r1-dev": {"runner": "agy", "role": "dev", "started": "2026-12-01T00:00:00Z"}}
+        st_uncol_run.pop("orca")
         st_no_dev = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         st_no_dev.update({"tests": {}})
         st_no_dev.pop("orca", None)
@@ -482,6 +485,7 @@ class RoundTests(unittest.TestCase):
             self.test_flag.unlink()
         snap_res = self._run_batch(ROUND_PS1, [
             ("uncol", {**self._round_p("review", 1, Force=True), "__state_file": str(tdir / "state.json"), "__state_json": json.dumps(st_uncol)}),
+            ("uncol_run", {**self._round_p("review", 1, Force=True), "__state_file": str(tdir / "state.json"), "__state_json": json.dumps(st_uncol_run)}),
             ("fail", {**self._round_p("review", 1, Force=True), "__state_file": str(tdir / "state.json"), "__state_json": json.dumps(st_fail)}),
             ("force_no_dev", {**self._round_p("review", 1, Force=True), "__state_file": str(tdir / "state.json"), "__state_json": json.dumps(st_no_dev)}),
             ("snap_fail", {**self._round_p("review", 1), "__state_file": str(tdir / "state.json"), "__state_json": json.dumps(st_no_dev), "__write_file": str(out_of_scope), "__write_text": "bad\n"}),
@@ -489,9 +493,19 @@ class RoundTests(unittest.TestCase):
         out_of_scope.unlink(missing_ok=True)
         self.assertEqual(snap_res["uncol"][0], 1, snap_res["uncol"][1])
         self.assertIn("ROUND_STOPPED T01 r1 快照：", snap_res["uncol"][1])
-        self.assertIn("snapshot -Task T01 -Name r1 -Force", snap_res["uncol"][1])
+        self.assertIn("collect -Task T01 -Name r1-dev", snap_res["uncol"][1])
+        self.assertNotIn("-Force", snap_res["uncol"][1])
+        self.assertEqual(snap_res["uncol_run"][0], 1, snap_res["uncol_run"][1])
+        self.assertIn("ROUND_STOPPED T01 r1 快照：最后一次开发派发 r1-dev 还没收集；它不经 Orca，等那条 run 命令自己结束后重跑本命令", snap_res["uncol_run"][1])
+        self.assertNotIn("collect", snap_res["uncol_run"][1])
+        self.assertNotIn("-Force", snap_res["uncol_run"][1])
         self.assertEqual(snap_res["fail"][0], 1, snap_res["fail"][1])
-        self.assertIn("ROUND_STOPPED T01 r1 快照：", snap_res["fail"][1])
+        self.assertIn("ROUND_STOPPED T01 r1 快照：最后一次开发派发 r1-dev 收集未通过", snap_res["fail"][1])
+        self.assertRegex(
+            snap_res["fail"][1],
+            r"；先按 checks\\r1-dev\.txt 和 logs\\ 下同名文件里的原因处理，Orca 派发的处理后同名重跑 collect 复查；"
+            r"核实改动确实该保留时，才手工运行 task\.ps1 snapshot -Task T01 -Name r1 -Force",
+        )
         self.assertEqual(snap_res["force_no_dev"][0], 1, snap_res["force_no_dev"][1])
         self.assertIn("ROUND_STOPPED T01 r1 快照：", snap_res["force_no_dev"][1])
         self.assertIn("snapshot -Task T01 -Name r1 -Force", snap_res["force_no_dev"][1])
