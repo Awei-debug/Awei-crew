@@ -254,13 +254,11 @@ def _write_inbox(orca_dir: Path, messages: list[tuple[str, str, str, str]], outc
     _write_lf(orca_dir / "inbox.json", json.dumps({"ok": True, "result": {"messages": rows}}, ensure_ascii=False))
 
 
+STATUS_ROUNDS_HEADER = "| 卡 | 轮次 | 快照 | 开发（模型，运行号，秒） | 检查和测试 | 审查（模型，运行号，秒）和结论 |"
+
+
 def _status_template_table_header() -> str:
-    lines = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8").splitlines()
-    idx = lines.index("## 各轮记录")
-    for i in range(idx + 1, len(lines) - 1):
-        if lines[i].startswith("|") and lines[i + 1].startswith("|---"):
-            return lines[i]
-    raise AssertionError("table header not found under ## 各轮记录 in templates/status.md")
+    return STATUS_ROUNDS_HEADER
 
 
 class CrewTests(unittest.TestCase):
@@ -2509,31 +2507,30 @@ class CrewTests(unittest.TestCase):
         self.assertIn(f"ended={state['tests']['base']['ended']}", test_lines["base"])
         self.assertIn(state["tests"]["r1"]["summary"], test_lines["r1"])
 
-        # Draft table matches templates/status.md columns and preserves 8 columns despite SUITE '|'
+        # Rounds table has 6 columns (no 对照/分诊) and preserves columns despite SUITE '|'
         table_header = _status_template_table_header()
-        self.assertIn("对照", table_header)
+        self.assertNotIn("对照", table_header)
+        self.assertNotIn("分诊", table_header)
+        self.assertIn("各轮记录：", lines)
+        self.assertNotIn("各轮记录草稿：", lines)
         self.assertIn(table_header, lines)
         r1_row = next(line for line in lines if line.startswith("| T01 | r1 |"))
         cells = [c.strip() for c in r1_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells), 8, r1_row)
+        self.assertEqual(len(cells), 6, r1_row)
         self.assertEqual(cells[0], "T01")
         self.assertEqual(cells[1], "r1")
         self.assertEqual(cells[2], f"`{state['snapshots'][0]['sha'][:7]}`")
         self.assertEqual(cells[3], f"gemini-4-neon-xhigh，`ctx_antigravity`，{state['orca']['runs']['r1-dev']['seconds']}")
         self.assertRegex(cells[4], r"^CHECK_OK；5/5，\d+s$")
         self.assertEqual(cells[5], f"gpt-6.2-sol xhigh，`ctx_codex`，{state['orca']['runs']['r1-review']['seconds']}：NEEDS_CHANGES")
-        self.assertEqual(cells[6], "")
-        self.assertEqual(cells[7], "")
 
         r2_row = next(line for line in lines if line.startswith("| T01 | r2 |"))
         cells_r2 = [c.strip() for c in r2_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells_r2), 8, r2_row)
+        self.assertEqual(len(cells_r2), 6, r2_row)
         self.assertEqual(cells_r2[2], "-")
         self.assertEqual(cells_r2[3], "gemini-4-neon-xhigh，`ctx_antigravity_f`，未 collect")
         self.assertEqual(cells_r2[4], "-")
         self.assertEqual(cells_r2[5], "-")
-        self.assertEqual(cells_r2[6], "")
-        self.assertEqual(cells_r2[7], "")
 
         idx_extra = lines.index("非 r<N> 派发：")
         extra_lines = lines[idx_extra + 1:]
@@ -2541,13 +2538,11 @@ class CrewTests(unittest.TestCase):
         self.assertFalse(any("r3.dev" in l for l in extra_lines))
         r3_row = next(line for line in lines if line.startswith("| T01 | r3 |"))
         cells_r3 = [c.strip() for c in r3_row.strip().strip("|").split("|")]
-        self.assertEqual(len(cells_r3), 8, r3_row)
+        self.assertEqual(len(cells_r3), 6, r3_row)
         self.assertEqual(cells_r3[2], "-")
         self.assertIn("未 collect", cells_r3[3])
         self.assertRegex(cells_r3[4], r"^-；5/5，\d+s$")
         self.assertEqual(cells_r3[5], "-")
-        self.assertEqual(cells_r3[6], "")
-        self.assertEqual(cells_r3[7], "")
 
         # After master moves, squash completes, and worktree is removed
         self.assertEqual(task("snapshot", "-Name", "r2").returncode, 0)
@@ -2624,7 +2619,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn("runner=codex role=- model=- effort=- dispatch=d2 seconds=- outcome=- verdict=- check=- logs\\r1-review.md=不在 未 collect", run_rev_line)
         row = next(l for l in leg_lines if l.startswith("| T02 | r1 |"))
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
-        self.assertEqual(cells, ["T02", "r1", "-", "-，`d1`，-", "-", "-，`d2`，未 collect：-", "", ""])
+        self.assertEqual(cells, ["T02", "r1", "-", "-，`d1`，-", "-", "-，`d2`，未 collect：-"])
 
         # F3: r<N> prefix boundary (r1b -> r1, r12 -> r12, review -> non-r<N>)
         t3_dir = tool_dir / "tasks" / "T03"
@@ -2654,7 +2649,10 @@ class CrewTests(unittest.TestCase):
         self.assertRegex(tools, r"(?m)^\| `status` \|")
 
         wf = (REFERENCES_DIR / "workflow.md").read_text(encoding="utf-8")
-        self.assertIn("从 `status` 的草稿抄一行", wf)
+        self.assertNotIn("从 `status` 的草稿抄一行", wf)
+        self.assertIn("task.ps1 status -Task '<卡1>,<卡2>,...'", wf)
+        self.assertIn("决定和例外", wf)
+        self.assertIn("rounds.md", wf)
         self.assertIn("先跑 `task.ps1 status`", wf)
         for token in ("BASE_TESTED", "BASE_UNTESTED", "PROMPT_STALE", "GATE_REFUSED", "accept", "收尾卡", "轻量核验"):
             self.assertIn(token, wf)
@@ -2682,6 +2680,10 @@ class CrewTests(unittest.TestCase):
 
         tpl = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8")
         self.assertIn("task.ps1 status", tpl)
+        self.assertNotIn("## 各轮记录", tpl)
+        self.assertIn("## 决定和例外", tpl)
+        self.assertNotIn("- 各卡：", tpl)
+        self.assertNotIn("- Orca run：", tpl)
         self.assertIn("对照", tpl)
         self.assertIn("分诊", tpl)
         self.assertIn("`accept` 记录", tpl)
@@ -4218,6 +4220,409 @@ class CrewTests(unittest.TestCase):
         self.assertNotIn("check=CHECK_FAILED", extra_lines["audit-chkfail"])
         self.assertEqual(extra_lines["audit-chkok"].count("CHECK_OK"), 1, extra_lines["audit-chkok"])
         self.assertNotIn("outcome=", extra_lines["audit-chkok"])
+
+    def test_status_multi_task_isolation_uncollected_and_last_orca_run(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        base_sha = _git(repo, ["rev-parse", "refs/heads/master"], env)
+
+        # Create T01 commit merged into master (worktree deleted) and T02 branch commit (worktree present)
+        _write_lf(repo / "src" / "t01.py", "x = 1\n")
+        _git(repo, ["add", "src/t01.py"], env)
+        _git(repo, ["commit", "-m", "T01 merged"], env)
+        t01_sha = _git(repo, ["rev-parse", "HEAD"], env)
+        t01_tree = _git(repo, ["rev-parse", f"{t01_sha}^{{tree}}"], env)
+
+        t02_wt = tool_dir / "wt" / "T02"
+        _git(repo, ["worktree", "add", "-b", "agent/T02", str(t02_wt), t01_sha], env)
+        _write_lf(t02_wt / "src" / "t02.py", "y = 2\n")
+        _git(t02_wt, ["add", "src/t02.py"], env)
+        _git(t02_wt, ["commit", "-m", "T02 r1"], env)
+        t02_sha = _git(t02_wt, ["rev-parse", "HEAD"], env)
+        t02_tree = _git(t02_wt, ["rev-parse", f"{t02_sha}^{{tree}}"], env)
+
+        crew = json.loads((tool_dir / "crew.json").read_text(encoding="utf-8"))
+        cmd_hash = hashlib.sha256(f"{crew['test_command']}\0{crew['python']}".encode("utf-8")).hexdigest()
+
+        t01_dir = tool_dir / "tasks" / "T01"
+        _write_lf(t01_dir / "triage-t01.md", "T01 accept reason\n")
+        _write_lf(t01_dir / "state.json", json.dumps({
+            "task": "T01",
+            "base": base_sha,
+            "head": t01_sha,
+            "squashed": t01_sha,
+            "snapshots": [{"name": "r1", "sha": t01_sha}],
+            "orca": {"runs": {
+                "r1-dev": {
+                    "runner": "agy", "role": "dev", "model": "model-t01-dev", "effort": "high",
+                    "dispatch": "disp-t01-dev", "run": "run-t01-dev",
+                    "started": "2026-01-01T00:00:00Z", "ended": "2026-01-01T00:01:00Z",
+                    "seconds": 60, "outcome": "succeeded", "check": "CHECK_OK", "collected_ok": True,
+                },
+                "r1-review": {
+                    "runner": "codex", "role": "review", "model": "model-t01-rev", "effort": "xhigh",
+                    "dispatch": "disp-t01-rev", "run": "run-t01-last",
+                    "head": t01_sha, "tree": t01_tree,
+                    "started": "2026-01-01T00:02:00Z", "ended": "2026-01-01T00:03:00Z",
+                    "seconds": 60, "outcome": "succeeded", "verdict": "NEEDS_CHANGES",
+                    "check": "CHECK_OK", "collected_ok": True,
+                    "accepted_at": "2026-01-01T00:04:00Z", "accepted_items": "triage-t01.md",
+                },
+                "audit-t01": {
+                    "runner": "codex", "role": "review", "dispatch": "disp-t01-audit", "run": "run-t01-old",
+                    "started": "2026-01-01T00:01:30Z",
+                },
+            }},
+            "tests": {
+                "r1": {
+                    "passed": True, "result": "passed", "clean": True, "seconds": 11,
+                    "tree": t01_tree, "command_hash": cmd_hash, "summary": "TEST_OK 1/1 skipped=0 wall=11s",
+                },
+            },
+        }, ensure_ascii=False))
+
+        t02_dir = tool_dir / "tasks" / "T02"
+        _write_lf(t02_dir / "triage-t02.md", "T02 accept reason\n")
+        _write_lf(t02_dir / "logs" / "r2-saved.md", "report saved without state update\n")
+        _write_lf(t02_dir / "state.json", json.dumps({
+            "task": "T02",
+            "base": t01_sha,
+            "head": t02_sha,
+            "snapshots": [{"name": "r1", "sha": t02_sha}],
+            "orca": {"runs": {
+                "r1-dev": {
+                    "runner": "agy", "role": "dev", "model": "model-t02-dev", "effort": "medium",
+                    "dispatch": "disp-t02-dev", "run": "run-t02",
+                    "started": "2026-01-02T00:00:00Z", "ended": "2026-01-02T00:00:25Z",
+                    "seconds": 25, "outcome": "succeeded", "check": "CHECK_OK", "collected_ok": True,
+                },
+                "r1-review": {
+                    "runner": "codex", "role": "review", "model": "model-t02-rev", "effort": "high",
+                    "dispatch": "disp-t02-rev", "run": "run-t02",
+                    "head": t02_sha, "tree": t02_tree,
+                    "started": "2026-01-02T00:01:00Z", "ended": "2026-01-02T00:01:30Z",
+                    "seconds": 30, "outcome": "succeeded", "verdict": "NEEDS_CHANGES",
+                    "check": "CHECK_OK", "collected_ok": True,
+                    "accepted_at": "2026-01-02T00:02:00Z", "accepted_items": "triage-t02.md",
+                },
+                "r2-fix": {
+                    "runner": "agy", "role": "dev", "model": "model-t02-dev", "effort": "medium",
+                    "dispatch": "disp-t02-r2-fix", "run": "run-t02-r2",
+                    "started": "2026-01-02T00:03:00Z",
+                },
+                "r2-saved": {
+                    "runner": "agy", "role": "dev", "model": "model-t02-dev", "effort": "medium",
+                    "dispatch": "disp-t02-r2-saved", "run": "run-t02-saved",
+                    "started": "2026-01-02T00:04:00Z",
+                },
+                "audit-t02": {
+                    "runner": "codex", "role": "review", "dispatch": "disp-t02-audit", "run": "run-t02-audit",
+                    "started": "2026-01-02T00:00:30Z", "ended": "2026-01-02T00:00:40Z",
+                    "seconds": 10, "outcome": "succeeded", "verdict": "PASS", "check": "CHECK_OK",
+                },
+            }},
+            "runs": {
+                "local-dev": {
+                    "runner": "agy", "role": "dev", "started": "2026-01-02T00:05:00Z",
+                },
+            },
+            "tests": {
+                "base": {
+                    "passed": True, "result": "passed", "clean": True, "seconds": 5,
+                    "tree": t01_tree, "command_hash": cmd_hash, "summary": "TEST_OK base wall=5s",
+                },
+                "r1": {
+                    "passed": True, "result": "passed", "clean": True, "seconds": 22,
+                    "tree": t02_tree, "command_hash": cmd_hash, "summary": "TEST_OK 2/2 skipped=0 wall=22s",
+                },
+            },
+        }, ensure_ascii=False))
+
+        calls_file = orca_dir / "calls.log"
+        calls_before = calls_file.read_bytes() if calls_file.exists() else b""
+        t1_before = (t01_dir / "state.json").read_bytes()
+        t2_before = (t02_dir / "state.json").read_bytes()
+
+        r_multi = task("status", task_id="T01,T02,T03")
+        self.assertEqual(r_multi.returncode, 0, r_multi.stdout + r_multi.stderr)
+        self.assertEqual(calls_file.read_bytes() if calls_file.exists() else b"", calls_before)
+        self.assertEqual((t01_dir / "state.json").read_bytes(), t1_before)
+        self.assertEqual((t02_dir / "state.json").read_bytes(), t2_before)
+
+        lines = r_multi.stdout.splitlines()
+        self.assertIn(f"STATUS T01 base={base_sha[:7]} head={t01_sha[:7]} squashed={t01_sha[:7]} master=已合并({t01_sha[:7]}) 工作树=不在 未提交=-", lines)
+        self.assertIn(f"STATUS T02 base={t01_sha[:7]} head={t02_sha[:7]} squashed=- master=未动 工作树=在 未提交=0", lines)
+        self.assertIn("STATUS T03 未开工", lines)
+
+        # Merged T01 must not print gate or uncollected lines; T02 prints gate (from its own triage file) and uncollected/unfinished runs
+        t01_idx = next(i for i, ln in enumerate(lines) if ln.startswith("STATUS T01 "))
+        t02_idx = next(i for i, ln in enumerate(lines) if ln.startswith("STATUS T02 "))
+        t03_idx = next(i for i, ln in enumerate(lines) if ln.startswith("STATUS T03 "))
+        t01_block = lines[t01_idx + 1 : t02_idx]
+        t02_block = lines[t02_idx + 1 : t03_idx]
+        self.assertEqual(t01_block, [], t01_block)
+        self.assertTrue(any(ln.startswith("门禁：可合并（主控接受 r1-review） | 命令哈希=") for ln in t02_block), t02_block)
+        uncol_fix = next(ln for ln in t02_block if ln.startswith("未收集 ") and "r2-fix" in ln)
+        self.assertIn("disp-t02-r2-fix", uncol_fix)
+        self.assertIn("run-t02-r2", uncol_fix)
+        self.assertIn("2026-01-02T00:03:00Z", uncol_fix)
+        uncol_saved = next(ln for ln in t02_block if ln.startswith("未收集 ") and "r2-saved" in ln)
+        self.assertIn("disp-t02-r2-saved", uncol_saved)
+        self.assertIn("run-t02-saved", uncol_saved)
+        self.assertIn("collect -Name r2-saved", uncol_saved)
+        unfin_local = next(ln for ln in t02_block if "local-dev" in ln)
+        self.assertTrue(unfin_local.startswith("未结束 local-dev source=run "), unfin_local)
+        self.assertIn("不用 collect", unfin_local)
+        self.assertIn("等命令自己结束", unfin_local)
+        self.assertFalse(any(ln.startswith("未收集 ") and "local-dev" in ln for ln in t02_block), t02_block)
+        self.assertFalse(any("TEST base " in ln or "wall=5s" in ln for ln in lines))
+
+        # Combined 6-column table keeps T01 and T02 strictly isolated (including accept triage files)
+        self.assertIn("各轮记录：", lines)
+        self.assertIn(STATUS_ROUNDS_HEADER, lines)
+        row_lines = [ln for ln in lines if re.match(r"^\| T0[12] \| r\d+ \|", ln)]
+        self.assertEqual([ln.split("|")[1].strip() + ":" + ln.split("|")[2].strip() for ln in row_lines], ["T01:r1", "T02:r1", "T02:r2"])
+        cells_t01_r1 = [c.strip() for c in row_lines[0].strip().strip("|").split("|")]
+        cells_t02_r1 = [c.strip() for c in row_lines[1].strip().strip("|").split("|")]
+        cells_t02_r2 = [c.strip() for c in row_lines[2].strip().strip("|").split("|")]
+        self.assertEqual(len(cells_t01_r1), 6)
+        self.assertIn("model-t01-dev", cells_t01_r1[3])
+        self.assertIn("11s", cells_t01_r1[4])
+        self.assertIn("已接受（triage-t01.md）", cells_t01_r1[5])
+        self.assertNotIn("triage-t02.md", row_lines[0])
+        self.assertIn("model-t02-dev", cells_t02_r1[3])
+        self.assertIn("22s", cells_t02_r1[4])
+        self.assertIn("已接受（triage-t02.md）", cells_t02_r1[5])
+        self.assertNotIn("triage-t01.md", row_lines[1])
+        self.assertIn("未 collect", cells_t02_r2[3])
+        self.assertEqual(cells_t02_r2[5], "-")
+
+        # Non-r<N> entries identify which card they belong to
+        idx_non = lines.index("非 r<N> 派发：")
+        non_lines = [ln for ln in lines[idx_non + 1 :] if ln.startswith("- ")]
+        self.assertTrue(any(ln.startswith("- T01 audit-t01（review）：") for ln in non_lines), non_lines)
+        self.assertTrue(any(ln.startswith("- T02 audit-t02（review）：") for ln in non_lines), non_lines)
+        self.assertEqual(lines[-1], "最近 Orca run：run-t02-saved（T02 r2-saved）")
+
+        # Merged card + unstarted card still surfaces latest Orca run for session recovery
+        r_merged_unstarted = task("status", task_id="T01,T03")
+        self.assertEqual(r_merged_unstarted.returncode, 0, r_merged_unstarted.stdout + r_merged_unstarted.stderr)
+        self.assertEqual(calls_file.read_bytes() if calls_file.exists() else b"", calls_before)
+        self.assertEqual(r_merged_unstarted.stdout.splitlines()[-1], "最近 Orca run：run-t01-last（T01 r1-review）")
+
+    def test_status_multi_task_rejected_by_mutating_commands(self):
+        base = self.make_temp_dir()
+        tool_dir = base / "crew"
+        env = _clean_env(base / "home")
+        _write_lf(tool_dir / "crew.json", json.dumps({"schema_version": 1, "repo": str(base / "repo"), "python": sys.executable, "test_command": "echo ok"}))
+        s1 = tool_dir / "tasks" / "T01" / "state.json"
+        s2 = tool_dir / "tasks" / "T02" / "state.json"
+        _write_lf(s1, json.dumps({"task": "T01", "base": "a" * 40, "head": "a" * 40, "snapshots": []}))
+        _write_lf(s2, json.dumps({"task": "T02", "base": "b" * 40, "head": "b" * 40, "snapshots": []}))
+        s1_before, s2_before = s1.read_bytes(), s2.read_bytes()
+
+        for cmd_args in (
+            ["start"],
+            ["snapshot", "-Name", "r1"],
+            ["accept", "-Name", "r1-review", "-Items", "tasks/T01/fix.md"],
+            ["test", "-Name", "r1"],
+        ):
+            r = _run_pwsh(TASK_PS1, [*cmd_args, "-Task", "T01,T02", "-Root", str(tool_dir)], tool_dir, env)
+            self.assertEqual(r.returncode, 2, (cmd_args, r.stdout, r.stderr))
+            self.assertIn("单个任务号", r.stdout)
+
+        self.assertEqual(s1.read_bytes(), s1_before)
+        self.assertEqual(s2.read_bytes(), s2_before)
+        self.assertFalse((tool_dir / "tasks" / "T01,T02").exists())
+
+    def test_check_assert_diff_details_and_limits(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        base_sha = _git(repo, ["rev-parse", "refs/heads/master"], env)
+        _git(repo, ["worktree", "add", "-b", "agent/T01", str(wt), base_sha], env)
+        _write_lf(t1_dir / "card.md", "```allow\ntests/*\n```\n")
+        (t1_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (t1_dir / "prompts").mkdir(parents=True, exist_ok=True)
+
+        long_body = "a" * 240
+        base_lines = [
+            "import unittest",
+            "class TestMore(unittest.TestCase):",
+            "    def test_drop(self):",
+            "        self.assertEqual('dup', 'dup')",
+            "        self.assertEqual('dup', 'dup')",
+            f"        self.assertEqual('{long_body}', 'v0')",
+            f"        self.assertEqual('{long_body}', 'v0')",
+        ] + [f"        self.assertEqual('old_{i:02d}', {i})" for i in range(11)] + ["        self.assertEqual('old_10', 10)"]
+        test_file = wt / "tests" / "test_app.py"
+        _write_lf(test_file, "\n".join(base_lines) + "\n")
+        _git(wt, ["add", "tests/test_app.py"], env)
+        _git(wt, ["commit", "-m", "base tests"], env)
+        head_sha = _git(wt, ["rev-parse", "HEAD"], env)
+        st_path = t1_dir / "state.json"
+        _write_lf(st_path, json.dumps({"task": "T01", "base": base_sha, "head": head_sha, "snapshots": [{"name": "base-tests", "sha": head_sha}]}))
+
+        # Case 1: NOTE (test names unchanged) with >10 missing/added, duplicate counts, and >200-char line
+        mod_lines = [
+            "import unittest",
+            "class TestMore(unittest.TestCase):",
+            "    def test_drop(self):",
+            "        self.assertEqual('dup', 'dup')",
+        ] + [f"        self.assertEqual('new_{i:02d}', {i})" for i in range(12)] + ["        self.assertEqual('new_11', 11)"]
+        _write_lf(test_file, "\n".join(mod_lines) + "\n")
+        r_note = task("check", "-Name", "note-diff")
+        self.assertEqual(r_note.returncode, 0, r_note.stdout + r_note.stderr)
+        self.assertIn("CHECK_OK", r_note.stdout)
+        self.assertIn("NOTE tests/test_app.py 少了 15 行旧断言", r_note.stdout)
+        note_chk = (t1_dir / "checks" / "note-diff.txt").read_text(encoding="utf-8")
+        for out in (r_note.stdout, note_chk):
+            out_lines = out.splitlines()
+            removed_lines = [ln for ln in out_lines if ln.startswith("  - ")]
+            added_lines = [ln for ln in out_lines if ln.startswith("  + ")]
+            self.assertEqual(len(removed_lines), 10, out)
+            self.assertEqual(len(added_lines), 10, out)
+            self.assertIn("  - self.assertEqual('dup', 'dup')(x1)", removed_lines)
+            long_line = next(ln for ln in removed_lines if "aaaa" in ln)
+            self.assertLessEqual(len(long_line), 200, long_line)
+            self.assertTrue(long_line.endswith("…(x2)"), long_line)
+            # Duplicate assertions beyond the 10th distinct line count by occurrence:
+            # old: old_08(1) + old_09(1) + old_10(2) = 4; new: new_10(1) + new_11(2) = 3
+            self.assertEqual(out_lines.count("  ……还有 4 行"), 1, out)
+            self.assertEqual(out_lines.count("  ……还有 3 行"), 1, out)
+
+        # Case 2: TEST_REMOVED checked via check, snapshot, and collect (problem count stays 1)
+        rem_lines = [
+            "import unittest",
+            "class TestMore(unittest.TestCase):",
+            "    def test_kept(self):",
+            "        self.assertEqual('replacement', 1)",
+        ]
+        _write_lf(test_file, "\n".join(rem_lines) + "\n")
+        r_rem = task("check", "-Name", "rem-diff")
+        self.assertEqual(r_rem.returncode, 1, r_rem.stdout + r_rem.stderr)
+        self.assertIn("CHECK_FAILED 1 ", r_rem.stdout)
+        self.assertIn("TEST_REMOVED tests/test_app.py：test_drop（少了 16 行旧断言）", r_rem.stdout)
+        rem_lines_out = r_rem.stdout.splitlines()
+        idx_rem = next(i for i, ln in enumerate(rem_lines_out) if ln.startswith("TEST_REMOVED "))
+        self.assertEqual(rem_lines_out[idx_rem + 1], "  消失的旧断言：")
+        self.assertIn("  + self.assertEqual('replacement', 1)", rem_lines_out)
+
+        r_snap = task("snapshot", "-Name", "r1-fail")
+        self.assertEqual(r_snap.returncode, 1, r_snap.stdout + r_snap.stderr)
+        self.assertIn("  消失的旧断言：", r_snap.stdout)
+        self.assertIn("  + self.assertEqual('replacement', 1)", r_snap.stdout)
+        self.assertIn("  消失的旧断言：", (t1_dir / "checks" / "r1-fail-snapshot.txt").read_text(encoding="utf-8"))
+
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        st["orca"] = {"runs": {"r1-dev": {
+            "runner": "agy", "role": "dev", "dispatch": "ctx_antigravity", "run": "run1",
+            "head": st["head"], "started": "2026-01-01T00:00:00Z",
+        }}}
+        _write_lf(st_path, json.dumps(st))
+        _write_inbox(orca_dir, [("worker_done", "ctx_antigravity", "done", "ok")])
+        r_col = task("collect", "-Name", "r1-dev")
+        self.assertEqual(r_col.returncode, 1, r_col.stdout + r_col.stderr)
+        self.assertIn("  消失的旧断言：", r_col.stdout)
+        self.assertIn("  + self.assertEqual('replacement', 1)", r_col.stdout)
+        self.assertIn("  消失的旧断言：", (t1_dir / "checks" / "r1-dev.txt").read_text(encoding="utf-8"))
+
+    def test_check_and_cli_actionable_hints_deduped(self):
+        tool_dir, orca_dir, task = self.make_orca_fixture()
+        repo = tool_dir.parent / "repo"
+        env = _clean_env(tool_dir.parent / "home")
+        wt = tool_dir / "wt" / "T01"
+        t1_dir = tool_dir / "tasks" / "T01"
+        base_sha = _git(repo, ["rev-parse", "refs/heads/master"], env)
+        _git(repo, ["worktree", "add", "-b", "agent/T01", str(wt), base_sha], env)
+        _write_lf(t1_dir / "card.md", "```allow\ntests/*\n```\n")
+        (t1_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (t1_dir / "prompts").mkdir(parents=True, exist_ok=True)
+        _write_lf(wt / "src" / "extra1.py", "a = 1\n")
+        _write_lf(wt / "src" / "extra2.py", "b = 2\n")
+        _git(wt, ["add", "src/extra1.py", "src/extra2.py"], env)
+        _git(wt, ["commit", "-m", "add extras"], env)
+        head_sha = _git(wt, ["rev-parse", "HEAD"], env)
+        state_path = t1_dir / "state.json"
+        st = {"task": "T01", "base": base_sha, "head": head_sha, "snapshots": []}
+        _write_lf(state_path, json.dumps(st))
+
+        # Trigger 2 OUT_OF_SCOPE + 2 DELETED + 1 TEST_REMOVED + 1 TEST_SKIPPED in one check
+        _write_lf(wt / "outside1.py", "1\n")
+        _write_lf(wt / "outside2.py", "2\n")
+        (wt / "src" / "extra1.py").unlink()
+        (wt / "src" / "extra2.py").unlink()
+        _write_lf(wt / "tests" / "test_app.py", "import unittest\n@unittest.skip('x')\nclass TestApp(unittest.TestCase):\n    pass\n")
+        r_chk = task("check", "-Name", "all-hints")
+        self.assertEqual(r_chk.returncode, 1, r_chk.stdout + r_chk.stderr)
+        self.assertIn("CHECK_FAILED 8 ", r_chk.stdout)
+        lines = r_chk.stdout.splitlines()
+        self.assertEqual(sum(1 for ln in lines if "改卡的 allow" in ln), 1, r_chk.stdout)
+        self.assertEqual(sum(1 for ln in lines if "要求删除或移动" in ln), 1, r_chk.stdout)
+        self.assertEqual(sum(1 for ln in lines if "核实测试覆盖还在" in ln), 1, r_chk.stdout)
+
+        # Missing prompt file hint includes -Name
+        r_no_prompt = task("dispatch", "-Runner", "agy", "-Name", "missing-p")
+        self.assertEqual(r_no_prompt.returncode, 2, r_no_prompt.stdout + r_no_prompt.stderr)
+        self.assertIn("没有提示词文件", r_no_prompt.stdout)
+        self.assertIn("prompt", r_no_prompt.stdout)
+        self.assertIn("-Name missing-p", r_no_prompt.stdout)
+
+        # Missing {{N}} and {{IDS}} hints
+        items_ok = t1_dir / "items.md"
+        _write_lf(items_ok, "F1: fix\n")
+        r_no_n = task("prompt", "-Template", "fix", "-Name", "p-no-n", "-Items", str(items_ok))
+        self.assertEqual(r_no_n.returncode, 2, r_no_n.stdout + r_no_n.stderr)
+        self.assertIn("模板里的 {{N}} 没有给值", r_no_n.stdout)
+        self.assertIn("-Round", r_no_n.stdout)
+
+        r_no_ids = task("prompt", "-Template", "rereview", "-Name", "p-no-ids", "-Round", "2")
+        self.assertEqual(r_no_ids.returncode, 2, r_no_ids.stdout + r_no_ids.stderr)
+        self.assertIn("模板里的 {{IDS}} 没有给值", r_no_ids.stdout)
+        self.assertIn("-Ids", r_no_ids.stdout)
+
+        # Missing -Items file hint in prompt and accept
+        r_bad_items_p = task("prompt", "-Template", "fix", "-Name", "p-bad-items", "-Round", "2", "-Items", "nope.md")
+        self.assertEqual(r_bad_items_p.returncode, 2, r_bad_items_p.stdout + r_bad_items_p.stderr)
+        err_first_line = r_bad_items_p.stdout.splitlines()[0]
+        self.assertRegex(err_first_line, r"(Cannot find path|找不到路径)")
+        self.assertIn("nope.md", err_first_line)
+        self.assertNotIn("找不到 -Items 文件", err_first_line)
+        self.assertIn("tasks\\T01\\<文件>", r_bad_items_p.stdout)
+        self.assertLess(r_bad_items_p.stdout.index(err_first_line), r_bad_items_p.stdout.index("处理："))
+
+        cur_head = st["head"]
+        cur_tree = _git(wt, ["rev-parse", f"{cur_head}^{{tree}}"], _clean_env(tool_dir.parent / "home"))
+        st["orca"] = {"runs": {
+            "r1-review": {
+                "runner": "codex", "role": "review", "dispatch": "ctx_codex", "run": "run1",
+                "head": cur_head, "tree": cur_tree, "started": "2026-01-01T00:00:00Z",
+                "ended": "2026-01-01T00:01:00Z", "outcome": "succeeded",
+                "verdict": "NEEDS_CHANGES", "check": "CHECK_OK", "collected_ok": True,
+            },
+        }}
+        _write_lf(state_path, json.dumps(st))
+        r_bad_items_a = task("accept", "-Name", "r1-review", "-Items", "nope.md")
+        self.assertEqual(r_bad_items_a.returncode, 1, r_bad_items_a.stdout + r_bad_items_a.stderr)
+        self.assertIn("ACCEPT_REFUSED", r_bad_items_a.stdout)
+        self.assertIn("tasks\\T01\\<文件>", r_bad_items_a.stdout)
+
+        # REVIEW_VERDICT_MISSING hint points to orca.md sections
+        _write_lf(orca_dir / "transcript.json", json.dumps({
+            "ok": True, "result": {"transcript": {"nextCursor": None, "messages": [
+                {"role": "assistant", "timestamp": _now_ms(10), "blocks": [{"type": "text", "text": "no verdict here"}]}
+            ]}}
+        }))
+        _write_inbox(orca_dir, [("worker_done", "ctx_codex", "rev", "still no verdict")])
+        r_miss = task("collect", "-Name", "r1-review")
+        self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
+        self.assertIn("REVIEW_VERDICT_MISSING", r_miss.stdout)
+        self.assertIn("references/orca.md", r_miss.stdout)
+        self.assertIn("dispatch 和 collect", r_miss.stdout)
+        self.assertIn("取报告", r_miss.stdout)
 
     def test_squash_rejects_multiline_message_without_blank_second_line(self):
         tool_dir, _, task = self.make_orca_fixture()

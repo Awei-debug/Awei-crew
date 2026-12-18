@@ -18,7 +18,7 @@
 | `test` | 在工作树里跑 `crew.json` 的 `test_command`，输出进 `logs\<名>.log`，打印一行结论和用时，结果写进 `state.json` 的 `tests[<名>]`。开跑要求工作树干净、`HEAD` 在最后快照上，否则拒绝且不写记录；结束时工作树或 `HEAD` 有变化记 `clean=false` 与 `dirty_files`，不能用作门禁 |
 | `snapshot` | `check` 通过后提交 `wip(<任务号>): <名>`；`-Force` 用于主控自己的改动，门禁只查主分支、HEAD 和分支，测试改名照常记下 |
 | `squash` | 先过只读 `check` 并核对合并门禁：当前代码树和测试命令上至少有一条干净通过的 `test`；所有审查记录的 `started` 都能解析；按派发时间最晚的审查收集成功、在当前代码树上、结论为 `PASS` 或已 `accept`。放行后留备份分支 `agent/<任务号>-wip`，把基线之后的提交压成一个，核对树不变，打印快进合并命令。不自己合并，没有绕过参数；提交说明有多行时第二行须为空行 |
-| `status` | 只读打印卡摘要、派发与测试明细（每条测试标明 `运行中`/`未完成`/`通过`/`失败`/`超时`/`已过期`/`旧格式`）、一行 `门禁：可合并（依据）` 或 `门禁：不可合并（原因）`，以及 `status.md`「各轮记录」草稿；不调 Orca、不写文件 |
+| `status` | 只读打印卡摘要、派发与测试明细（每条测试标明 `运行中`/`未完成`/`通过`/`失败`/`超时`/`已过期`/`旧格式`）、一行 `门禁：可合并（依据）` 或 `门禁：不可合并（原因）`，以及 6 列「各轮记录」表（`accept` 的审查注明已接受和分诊文件）；`-Task` 支持逗号分隔多卡，多卡时省略已合并卡的门禁和未收集派发（只看 `state.json` 判断未收集，报告已存而状态未写时提示同名重跑 `collect`），无 `state.json` 的卡打印 `STATUS <卡> 未开工`，末尾附最近一次派发的 Orca run；不调 Orca、不写文件（其余命令收到多个任务号报错退出码 2） |
 
 - `run`、`dispatch` 可加 `-Role dev|review`。默认 agy=dev、codex=review。`dispatch` 按 `orca.last[执行器]` 续接，`run` 按 `sessions[执行器]` 续接。同一卡应为开发、审查选不同执行器。
 - `dispatch` 可加 `-Model <id>`、`-Effort <low|medium|high|xhigh|max>`、`-ResumeFrom <任务号>`。开新会话时，按次参数覆盖 `oil-delegate\config.json` 的固定值，最终模型不能为空；`-Model` 须在当前执行器的 `models` 列表中登记，固定模型自动视为已登记。续接时 `-Model` 和 `-Effort` 只参与来源比对。`run` 等其他命令传这三个参数会报错。
@@ -37,7 +37,7 @@
 | `WRONG_GIT_ROOT` | 开发报告首个非空行里的 Git 根目录和本卡工作树不同。跨卡派发当轮的报告缺路径时只提示 |
 | `OLD_WORKTREE_CHANGED` | `old_worktree` 记录的旧工作树仍在，且有未提交的改动。旧目录还在但已无法确认为工作树根目录时只提示 |
 | `STATE_LOCK_TIMEOUT` | 等 `state.json.lock` 超时，`state.json` 保持原样并退出（退出码 2） |
-| `STATE_WRITE_FAILED` | `snapshot` / `squash` 已提交或 `dispatch` 已派出 worker 后写 `state.json` 失败（等锁超时或替换重试用完），不回滚外部操作。恢复：先确认这张卡没有别的命令在跑，再按这一行给出的提交号或 dispatch id 手工补 `state.json` 里对应的字段（`snapshot` 补 `head` 和 `snapshots`，`dispatch` 补 `orca.runs.<名>` 和 `orca.last`，其中除 dispatch id 外的 `runner`、`role`、`run`、`head`、`tree`、`model`、`effort`、`started` 以及续接时的 `resumed_from`、`old_worktree` 从回执 `logs\<名>.dispatch.json`、当时 `HEAD`/`HEAD^{tree}` 与派发参数补，`squash` 补 `head` 和 `squashed`）；不要重跑 `snapshot`/`dispatch`/`squash` 原命令，换个名字重派会多派一个 worker。另：`collect` 存好报告后若写状态失败（`STATE_LOCK_TIMEOUT` 或 `ERROR`），`status` 会把它当成已收集，但状态里没有 `outcome` 和检查结果；故障解除后用同一个 `-Name` 重跑 `collect` 即可（`collect` 允许同名重跑，会覆盖报告并补写状态） |
+| `STATE_WRITE_FAILED` | `snapshot` / `squash` 已提交或 `dispatch` 已派出 worker 后写 `state.json` 失败（等锁超时或替换重试用完），不回滚外部操作。恢复：先确认这张卡没有别的命令在跑，再按这一行给出的提交号或 dispatch id 手工补 `state.json` 里对应的字段（`snapshot` 补 `head` 和 `snapshots`，`dispatch` 补 `orca.runs.<名>` 和 `orca.last`，其中除 dispatch id 外的 `runner`、`role`、`run`、`head`、`tree`、`model`、`effort`、`started` 以及续接时的 `resumed_from`、`old_worktree` 从回执 `logs\<名>.dispatch.json`、当时 `HEAD`/`HEAD^{tree}` 与派发参数补，`squash` 补 `head` 和 `squashed`）；不要重跑 `snapshot`/`dispatch`/`squash` 原命令，换个名字重派会多派一个 worker。另：`collect` 存好报告后若写状态失败（`STATE_LOCK_TIMEOUT` 或 `ERROR`），`status` 单卡模式会把它当成已收集，但状态里没有 `outcome` 和检查结果；多卡模式仍算未收集并提示同名重跑 `collect`；故障解除后用同一个 `-Name` 重跑 `collect` 即可（`collect` 允许同名重跑，会覆盖报告并补写状态） |
 | `TEST_TIMEOUT` | `test` 超过 `test_timeout_seconds`：只结束本次启动的整棵进程树，`tests[<名>]` 记 `passed=false`、`result="timeout"`，退出码 1 |
 | `BASE_TESTED` / `BASE_UNTESTED` | `start` 在同工具目录的其他任务里，找到 / 没找到基线代码树与当前测试命令哈希都匹配的干净通过记录；找到时写明 `<任务>/<名>` |
 | `PROMPT_STALE` | 审查的 `dispatch` 或 `run`（含 `-Resume`）发现提示词里没有当前 `HEAD` 完整提交号；不派发、不写记录，退出码 1 |

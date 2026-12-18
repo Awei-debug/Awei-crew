@@ -27,10 +27,10 @@
 一批一份，放在批次目录（如 `tasks\<批次>\status.md`），用 `templates\status.md` 起头。它是这一批唯一的人看的摘要：恢复上下文、交付索引和批次报告都是它，各卡不再单写报告。
 
 - **开头：** 范围、卡、过程文件索引和本批全部提交（各卡合并、收尾改动、知识库），恢复上下文时先从这里找文件。
-- **当前：** 约 15 行，原地改写：各卡在哪一步、下一步、在等什么、Orca run、待用户拍板的事。
-- **各轮记录：** 每轮一行，所有卡共用一张表，含「对照」（见下「逐卡对照」）和「分诊」。
-- **收尾：** 验收、合并、清理、`accept` 记录、找用户的次数、复盘数、沉淀。
-- 原始证据（各卡的 `prompts\`、`logs\`、`checks\`、`state.json` 和 git 提交）照旧留在各卡目录，`status.md` 只索引、不复制。提交号、会话号、开始时间以 `state.json` 和 git 为准，抄进 `status.md` 时照抄，不在第三处再写。
+- **当前：** 约 15 行，原地改写：更新时间、下一步、在等什么、待用户拍板的事，并写明用 `task.ps1 status -Task '<卡1>,<卡2>,...'` 查各卡进度与 Orca run。
+- **决定和例外：** 一件事一行：用户的决定、换人、暂停、逐卡对照超了门槛、跳过基线测试的理由、超时类测试失败的归因和两次结果。
+- **收尾：** 验收、合并、清理、`accept` 记录、找用户的次数、复盘数、沉淀；整批 `status` 输出另存为本目录 `rounds.md`。
+- 原始证据（各卡的 `prompts\`、`logs\`、`checks\`、`state.json` 和 git 提交）照旧留在各卡目录，`status.md` 只索引、不复制。`state.json` 里有的进度、运行号和结果现查，不再手抄；提交号、会话号、开始时间以 `state.json` 和 git 为准。
 
 ## 里程碑架构审查
 
@@ -60,15 +60,15 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
 
 | 步骤 | 命令 | 主控要做的 |
 |---|---|---|
-| 开工 | `start`，填好 `card.md` | 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md` 记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`） |
+| 开工 | `start`，填好 `card.md` | 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md`「决定和例外」记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`） |
 | 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
 | 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，再 `snapshot -Name r1 -Force`；否则直接 `snapshot -Name r1` | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容不写进去，见「收尾」 |
-| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review` | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把两次结果写进 `status.md`，不调大超时，也不当回归交返修 |
-| 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>` | 按 `triage.md` 处理，不修的理由写进 `status.md`；有 P0 时不 `accept`，停下交给用户 |
+| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review` | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把归因和两次结果写进 `status.md`「决定和例外」，不调大超时，也不当回归交返修 |
+| 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>` | 按 `triage.md` 处理，不修的理由只写进分诊文件；有 P0 时不 `accept`，停下交给用户 |
 | 返修与快照 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`snapshot -Name r2`（需同步 `AGENTS.md` 时先改再用 `-Force`） | 返修后有新快照，必须重新用 `prompt` 生成复审提示词；拿旧提示词派会被 `PROMPT_STALE` 拒掉 |
 | 测试与复审 | 先 `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`、`dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`，再把 `test -Name r2` 放后台；两边都结束后 `collect -Name r2-rereview` | 启动前核对提示词里真的带上了分诊说明。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起 |
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | `squash` 自动核对门禁（条件见 `tools.md`），不满足报 `GATE_REFUSED`。有批次授权就直接合并，没有就先问用户 |
-| 记录 | 从 `status` 的草稿抄一行进 `status.md`、补上「对照」和「分诊」，再改「当前」 | 按「逐卡对照」填对照列；用 `accept` 合并的卡，写明接受了哪次审查、剩下哪些条目和理由 |
+| 记录 | 更新 `status.md` 的「当前」；有决定、例外或对照超门槛时在「决定和例外」记一行 | 各卡进度不手抄，要看用 `task.ps1 status -Task '<卡1>,<卡2>,...'`；`accept` 接受的审查与分诊文件已由脚本自动带出 |
 
 **并行时的规矩：**
 - `test` 和审查两边都没结束前，主控不改工作树。
@@ -83,12 +83,12 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
 
 ### 逐卡对照
 
-每卡收尾时对照三项，结果记进 `status.md` 各轮记录的「对照」一栏：
+每卡收尾时对照三项；超过门槛时在 `status.md`「决定和例外」记一行：
 - **首轮开发用时：** 门槛是对照样本的 1.5 倍；
 - **首审 P1 数：** 门槛是对照样本的 1.5 倍；
 - **全量墙钟：** 门槛是上一张卡的 1.5 倍，用每轮已有的 `test` 记录（值不值得改，看绝对用时、出现频率和改造成本）。
 
-超过门槛只触发主控在派下一张卡前重评粒度和人选（全量墙钟则评估原因和代价）：记一行，在下一次例行汇报里说明，不自动换人、拆卡或暂停。
+超过门槛只触发主控在派下一张卡前重评粒度和人选（全量墙钟则评估原因和代价）：在 `status.md`「决定和例外」记一行，在下一次例行汇报里说明，不自动换人、拆卡或暂停。
 
 ## 会话
 
@@ -109,12 +109,12 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
 
 上下文被压缩、换了主控会话、额度用完后恢复，都按这四步接上：
 
-1. 读批次 `status.md` 的「当前」。
-2. 对还没合并的卡，先跑 `task.ps1 status` 看工作树、各次派发与测试明细；标了「未 collect」的就是还没 `collect`。
-3. `ORCA orchestration run-current` 看当前会话有没有绑定 Orca run；为空就 `run-use --id <run>`（run 号在 `orca.runs` 或派发回执里），见 `orca.md` 的「续接」。
-4. 对没 `collect` 的派发跑 `collect`（审查记录等同一快照的 `test` 结束后再 `collect`，开发记录照旧）；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。
+1. 读批次 `status.md` 的「当前」（需要了解已定事项或例外时再看「决定和例外」）。
+2. 先跑 `task.ps1 status`（加 `-Task '<卡1>,<卡2>,...'`）一次看整批进度、未合并卡的门禁和未收集/未结束派发（报告已存、状态没写的按提示用同一个名字重跑 `collect`）；整批输出不含 `base` 这类不按轮次起名的测试，要看就查单卡 `task.ps1 status -Task <卡号>`。
+3. `ORCA orchestration run-current` 看当前会话有没有绑定 Orca run；为空就 `run-use --id <run>`（多卡时 run 号在整批 `status` 的「未收集」行或末尾的「最近 Orca run」行里；整批只有一张卡时单卡 `status` 不打印 Orca run，从 `state.json` 的 `orca.runs` 或派发回执里取），见 `orca.md` 的「续接」。
+4. 对没 `collect` 的派发跑 `collect`，只限 Orca 的「未收集」派发（审查记录等同一快照的 `test` 结束后再 `collect`，开发记录照旧）；`COLLECT_PENDING` 就结束本轮等唤醒。拿不准 worker 是不是还在跑，先 `worker-show` 核实，不重新派发。不经 Orca 的 `source=run` 派发不用 `collect`，等命令自己结束。
 
-- 暂停（额度、等用户决定）时，在「当前」写一行等什么、从什么时候开始；恢复后在收尾的复盘数里记恢复用了多久。
+- 暂停（额度、等用户决定）时，在「当前」写一行等什么、从什么时候开始，在「决定和例外」记一行；恢复后在收尾的复盘数里记恢复用了多久。
 - 状态对不上（`state.json`、`status.md`、git 三者说法不一）时，以 git 和 `state.json` 为准，先核实再动手。
 
 ## 主控的纪律
@@ -152,7 +152,8 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
 
 ## 收尾
 
-- **补全 `status.md` 的收尾段：** 验收结果、清理记录、`accept` 记录（列出本批用 `accept` 合并的审查）、复盘数，以及固定授权节点（开工、外部动作、批次验收、推送）之外找了用户几次、各为什么。
+- **保存整批记录：** 把 `task.ps1 status -Task '<卡1>,<卡2>,...'` 的输出存成批次目录的 `rounds.md`。
+- **补全 `status.md` 的收尾段：** 验收结果、清理记录、`accept` 记录（列出本批用 `accept` 合并的审查和分诊文件路径）、复盘数，以及固定授权节点（开工、外部动作、批次验收、推送）之外找了用户几次、各为什么。
 - **流程自审：** 照收尾段的四行写（效率、职责、质量、人工介入），没有就写「无」，不另开复盘。
 - **批末改动分两条路：**
   - **产品改动**（技能规则、模板、配置、程序或测试会读的文档，含 `AGENTS.md` 里没声明为记录的部分）：走收尾卡——`start` → 主控修改 → `snapshot -Force` → `test` 和一次普通审查同时跑 → 两边结束后 `collect` 与分诊 → `squash` → 快进合并。

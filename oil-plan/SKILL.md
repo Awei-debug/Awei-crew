@@ -85,4 +85,4 @@ metadata:
 
 - [references/plan-rubric.md](references/plan-rubric.md)：撰写或审阅方案、组装外部执行契约、收尾合并时阅读，含好差方案对照、动手前核对清单、快规则派发模板与收尾合并清单。
 - [references/subagent-mode.md](references/subagent-mode.md)：开启子 Agent 模式时阅读，含主 Agent 与子 Agent 的分工、派给谁、派发提示与汇报格式、验收返工和并行隔离。
-- [scripts/preferences.py](scripts/preferences.py)：读写本机个人偏好文件，与 `oil-explore` 自带的同名脚本保持一致。
+- [scripts/preferences.py](scripts/preferences.py)：读写本机个人偏好文件。
