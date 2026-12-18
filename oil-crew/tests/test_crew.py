@@ -1982,7 +1982,7 @@ class CrewTests(unittest.TestCase):
         # 7. rereview after a non-rename snapshot omits the renamed-tests section.
         _write_lf(wt / "src" / "app.py", "def ok():\n    return 2\n")
         self.assertEqual(task("snapshot", "-Name", "s3").returncode, 0)
-        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_none", "-Round", "2", "-Ids", "F1").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_none", "-Round", "2", "-Ids", "F1", "-Extra", "无补充").returncode, 0)
         rerv_none = (task_dir / "prompts" / "rerv_none.md").read_text(encoding="utf-8")
         self.assertNotIn("测试改名", rerv_none)
         self.assertNotIn("TEST_RENAMED", rerv_none)
@@ -2005,7 +2005,7 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(r_s4.returncode, 0, r_s4.stdout + r_s4.stderr)
         expected_ren4 = "TEST_RENAMED tests/test_plain.py：去掉 test_dup_b；新增 无；旧断言 3 行都在"
         self.assertIn(expected_ren4, r_s4.stdout)
-        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_has", "-Round", "3", "-Ids", "F2").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "rerv_has", "-Round", "3", "-Ids", "F2", "-Extra", "无补充").returncode, 0)
         rerv_has = (task_dir / "prompts" / "rerv_has.md").read_text(encoding="utf-8")
         self.assertIn("【测试改名（仅核对文件内旧断言行未丢失；请逐个核对去掉的用例名", rerv_has)
         self.assertIn(expected_ren4, rerv_has)
@@ -2291,7 +2291,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn("handles {{OLD_TOKEN}}", rev_text)
         self.assertIn("handles {{NEW_TOKEN}}", rev_text)
 
-        r_rerv = task("prompt", "-Template", "rereview", "-Name", "rerv-tok", "-Round", "2", "-Ids", "F1")
+        r_rerv = task("prompt", "-Template", "rereview", "-Name", "rerv-tok", "-Round", "2", "-Ids", "F1", "-Extra", "无补充")
         self.assertEqual(r_rerv.returncode, 0, r_rerv.stdout + r_rerv.stderr)
         rerv_text = (task_dir / "prompts" / "rerv-tok.md").read_text(encoding="utf-8")
         self.assertIn("handles {{NEW_TOKEN}}", rerv_text)
@@ -2662,10 +2662,10 @@ class CrewTests(unittest.TestCase):
         self.assertIn("-Role review -Name <新名> -PromptFile <原提示词>", wf)
         self.assertNotIn("不写进 `AGENTS.md` 等规则文档", wf)
         self.assertNotIn("结论冲突、升级、额度用完", wf)
-        # F2: dispatch review before starting background test in both task table rows
+        # 「任务」表两行以 round.ps1 review 为主流程（先派审查、测试完再收集由 test_round_ 证明）
         for row_prefix in ("| 测试与审查 |", "| 测试与复审 |"):
             row = next(ln for ln in wf.splitlines() if ln.startswith(row_prefix))
-            self.assertLess(row.index("dispatch"), row.index("test -Name"), row_prefix)
+            self.assertIn("round.ps1 review", row, row_prefix)
         # F3: recovery step 4 waits for same-snapshot test before collecting review
         rec_step4 = next(ln for ln in wf.splitlines() if ln.startswith("4. 对没 `collect` 的派发"))
         self.assertIn("test", rec_step4)
@@ -2676,7 +2676,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn("-PromptFile <原提示词>", orca)
         self.assertNotIn("重新生成审查提示词（`task.ps1 prompt`），用新 `-Name` 另派一次审查", orca)
         collect_line = next(ln for ln in orca.splitlines() if ln.startswith("3. **收到 `worker_done`：**"))
-        self.assertIn("先 `prompt`、`dispatch` 审查后把 `test` 放后台", collect_line)
+        self.assertIn("round.ps1 review", collect_line)
 
         tpl = (TEMPLATES_DIR / "status.md").read_text(encoding="utf-8")
         self.assertIn("task.ps1 status", tpl)
@@ -3896,7 +3896,7 @@ class CrewTests(unittest.TestCase):
         standard = skills / "oil-code-review" / "references" / "standard.md"
 
         def prompt(tpl: str, name: str) -> subprocess.CompletedProcess[str]:
-            extra = ["-Round", "2", "-Ids", "F1"] if tpl == "rereview" else []
+            extra = ["-Round", "2", "-Ids", "F1", "-Extra", "无补充"] if tpl == "rereview" else []
             return _run_pwsh(
                 task_ps1, ["prompt", "-Task", "T01", "-Root", str(tool_dir), "-Template", tpl, "-Name", name, *extra], base, env,
             )
@@ -3982,7 +3982,7 @@ class CrewTests(unittest.TestCase):
 
         state["snapshots"].append({"name": "r2", "sha": state["head"]})
         _write_lf(t1_dir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
-        r_rerv = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1")
+        r_rerv = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1", "-Extra", "无补充")
         self.assertEqual(r_rerv.returncode, 0, r_rerv.stdout + r_rerv.stderr)
         rerv_prompt = (t1_dir / "prompts" / "r2-rereview.md").read_text(encoding="utf-8")
         self.assertNotIn("TEST_RENAMED", rerv_prompt)
@@ -4579,7 +4579,7 @@ class CrewTests(unittest.TestCase):
         self.assertIn("模板里的 {{N}} 没有给值", r_no_n.stdout)
         self.assertIn("-Round", r_no_n.stdout)
 
-        r_no_ids = task("prompt", "-Template", "rereview", "-Name", "p-no-ids", "-Round", "2")
+        r_no_ids = task("prompt", "-Template", "rereview", "-Name", "p-no-ids", "-Round", "2", "-Extra", "无补充")
         self.assertEqual(r_no_ids.returncode, 2, r_no_ids.stdout + r_no_ids.stderr)
         self.assertIn("模板里的 {{IDS}} 没有给值", r_no_ids.stdout)
         self.assertIn("-Ids", r_no_ids.stdout)
@@ -5836,7 +5836,7 @@ sys.stdout.flush()
         self.assertEqual(task("squash", "-MessageFile", str(msg1), task_id="T01").returncode, 1)
 
         self.assertEqual(task("test", "-Name", "r2", task_id="T01").returncode, 0)
-        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "AGENTS", task_id="T01").returncode, 0)
+        self.assertEqual(task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "AGENTS", "-Extra", "无补充", task_id="T01").returncode, 0)
         self.assertEqual(task("dispatch", "-Runner", "codex", "-Name", "r2-rereview", "-Resume", task_id="T01").returncode, 0)
 
         # (F1-1) Transcript only has pre-dispatch old PASS and worker_done body lacks verdict -> COLLECT_FAILED, gate refuses
@@ -6212,7 +6212,7 @@ sys.stdout.flush()
         _write_lf(wt6 / "AGENTS.md", "# Updated rules\n")
         self.assertEqual(task("snapshot", "-Name", "r3", "-Force", task_id="T06").returncode, 0)
         r3_sha = _git(wt6, ["rev-parse", "HEAD"], env)
-        r_rrp = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1", task_id="T06")
+        r_rrp = task("prompt", "-Template", "rereview", "-Name", "r2-rereview", "-Round", "2", "-Ids", "F1", "-Extra", "无补充", task_id="T06")
         self.assertEqual(r_rrp.returncode, 0, r_rrp.stdout + r_rrp.stderr)
         rrp_text = (t6_dir / "prompts" / "r2-rereview.md").read_text(encoding="utf-8")
         self.assertIn(f"上一轮快照 `{r1_sha}`", rrp_text)
@@ -6229,7 +6229,7 @@ sys.stdout.flush()
         expected_ren4 = "TEST_RENAMED tests/test_app.py：去掉 test_smoke_r2；新增 test_smoke_r4；旧断言 1 行都在"
         self.assertEqual(task("snapshot", "-Name", "r4", task_id="T06").returncode, 0)
         r4_sha = _git(wt6, ["rev-parse", "HEAD"], env)
-        r_rrp4 = task("prompt", "-Template", "rereview", "-Name", "r3-rereview", "-Round", "3", "-Ids", "F1", task_id="T06")
+        r_rrp4 = task("prompt", "-Template", "rereview", "-Name", "r3-rereview", "-Round", "3", "-Ids", "F1", "-Extra", "无补充", task_id="T06")
         self.assertEqual(r_rrp4.returncode, 0, r_rrp4.stdout + r_rrp4.stderr)
         rrp4_text = (t6_dir / "prompts" / "r3-rereview.md").read_text(encoding="utf-8")
         self.assertIn(f"git diff {r1_sha} {r4_sha}", rrp4_text)
@@ -6743,7 +6743,7 @@ sys.stdout.flush()
             "head": r3_1_sha, "tree": r3_1_tree, "verdict": "NEEDS_CHANGES",
         }}}
         _write_lf(state3_path, json.dumps(st3, ensure_ascii=False, indent=2) + "\n")
-        r_p1 = task("prompt", "-Template", "rereview", "-Name", "rr-c1", "-Round", "2", "-Ids", "F1", task_id="T03")
+        r_p1 = task("prompt", "-Template", "rereview", "-Name", "rr-c1", "-Round", "2", "-Ids", "F1", "-Extra", "无补充", task_id="T03")
         self.assertEqual(r_p1.returncode, 0, r_p1.stdout + r_p1.stderr)
         p1_text = (t3_dir / "prompts" / "rr-c1.md").read_text(encoding="utf-8")
         self.assertIn(f"上一轮快照 `{base3_sha}`", p1_text)
@@ -6756,7 +6756,7 @@ sys.stdout.flush()
         r3_2_tree = _git(wt3, ["rev-parse", "HEAD^{tree}"], env)
         _write_lf(wt3 / "src" / "app.py", "def ok():\n    return 33\n")
         self.assertEqual(task("snapshot", "-Name", "r3", task_id="T03").returncode, 0)
-        r_p2 = task("prompt", "-Template", "rereview", "-Name", "rr-c2", "-Round", "2", "-Ids", "F1", task_id="T03")
+        r_p2 = task("prompt", "-Template", "rereview", "-Name", "rr-c2", "-Round", "2", "-Ids", "F1", "-Extra", "无补充", task_id="T03")
         self.assertEqual(r_p2.returncode, 0, r_p2.stdout + r_p2.stderr)
         p2_text = (t3_dir / "prompts" / "rr-c2.md").read_text(encoding="utf-8")
         self.assertIn(f"上一轮快照 `{r3_2_sha}`", p2_text)
@@ -6770,7 +6770,7 @@ sys.stdout.flush()
             "head": r3_2_sha, "tree": r3_2_tree, "started": "bad-ts", "verdict": "NEEDS_CHANGES",
         }
         _write_lf(state3_path, json.dumps(st3, ensure_ascii=False, indent=2) + "\n")
-        r_p3 = task("prompt", "-Template", "rereview", "-Name", "rr-c3", "-Round", "3", "-Ids", "F1", task_id="T03")
+        r_p3 = task("prompt", "-Template", "rereview", "-Name", "rr-c3", "-Round", "3", "-Ids", "F1", "-Extra", "无补充", task_id="T03")
         self.assertEqual(r_p3.returncode, 0, r_p3.stdout + r_p3.stderr)
         p3_text = (t3_dir / "prompts" / "rr-c3.md").read_text(encoding="utf-8")
         self.assertIn(f"上一轮快照 `{r3_1_sha}`", p3_text)

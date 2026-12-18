@@ -52,34 +52,36 @@
 ## 任务
 
 ```
-start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md）→ snapshot
-  →（test 与 审查 同时开始）→ 两边都结束后 collect 审查 → 分诊
-  →（有要修的：返修 → collect → snapshot →（test 与 复审 同时开始）→ 两边都结束后 collect 复审 → 分诊，最多 3 轮返修，口径见 triage.md）
+start → round.ps1 dev -Round 1 → collect →（有新模块或新约定时同步 AGENTS.md）→ round.ps1 review -Round 1（放后台：snapshot + 审查 + test + collect）→ 分诊
+  →（有要修的：round.ps1 dev -Round N -Items <分诊文件> → collect → round.ps1 review -Round N -Ids <编号> -Extra <分诊说明>（放后台）→ 分诊，最多 3 轮返修，口径见 triage.md）
   → PASS 或分诊后由主控 accept → squash（核对门禁）→ 快进合并
 ```
 
 | 步骤 | 命令 | 主控要做的 |
 |---|---|---|
 | 开工 | `start`，填好 `card.md` | 报 `BASE_UNTESTED` 时跑 `test -Name base` 记下基线结果；报 `BASE_TESTED <任务>/<名>` 时可以跳过，在 `status.md`「决定和例外」记一行理由（外部测试入口脚本刚改过时不跳过，见 `tools.md`） |
-| 开发 | `prompt -Template dev -Name r1-dev`，再 `dispatch -Runner <开发执行器> -Role dev -Name r1-dev`；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom <上一张卡>`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生 |
-| 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，再 `snapshot -Name r1 -Force`；否则直接 `snapshot -Name r1` | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容不写进去，见「收尾」 |
-| 测试与审查 | 先 `prompt -Template review -Name r1-review`、`dispatch -Runner <审查执行器> -Role review -Name r1-review`，再把 `test -Name r1` 放后台；两边都结束后 `collect -Name r1-review` | 首审开新会话，不带 `-Resume`。测试看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把归因和两次结果写进 `status.md`「决定和例外」，不调大超时，也不当回归交返修 |
+| 开发 | `round.ps1 dev -Round 1`（跨卡可加 `-ResumeFrom <上一张卡>`）；Orca 唤醒后 `collect -Name r1-dev` | 按「会话」决定是否用 `-ResumeFrom`。看 `collect` 和 `check` 的结论，再补查项目特有的卫生；停下时按 `ROUND_STOPPED` 提示处理后重跑 |
+| 同步与快照 | 有新模块或新约定时先改 `AGENTS.md`，随后在 `round.ps1 review` 上加 `-Force`；否则直接进下一步 | 改 `AGENTS.md` 时保持原来的换行（Git Bash 的 `sed -i` 会把 CRLF 文件整份改成 LF，改 CRLF 文件用 Edit 工具或按字节替换）。每批都会变的内容不写进去，见「收尾」 |
+| 测试与审查 | 后台运行 `round.ps1 review -Round 1`（主控改过 `AGENTS.md` 等文件时加 `-Force`） | 它串起 `snapshot r1`、首审派发（开新会话）、`test r1` 和 `collect r1-review`。审查先交回、后台命令还没结束时，直接结束本轮。看汇总和每项用时：超时类失败先做 A/B，把失败文件单独跑，单独跑能过就是 CPU 争用，重跑门禁并把归因和两次结果写进 `status.md`「决定和例外」，不调大超时，也不当回归交返修 |
 | 分诊与收口 | 写分诊文件（如 `fix-r1-items.md`）；无要修条目且结论为 `NEEDS_CHANGES` 时跑 `accept -Name <审查名> -Items tasks\<任务号>\<分诊文件>` | 按 `triage.md` 处理，不修的理由只写进分诊文件；有 P0 时不 `accept`，停下交给用户 |
-| 返修与快照 | `prompt -Template fix -Name r2-fix -Round 2 -Items tasks\<任务号>\fix-r1-items.md`，再 `dispatch -Runner <开发执行器> -Role dev -Name r2-fix -Resume`、`collect`、`snapshot -Name r2`（需同步 `AGENTS.md` 时先改再用 `-Force`） | 返修后有新快照，必须重新用 `prompt` 生成复审提示词；拿旧提示词派会被 `PROMPT_STALE` 拒掉 |
-| 测试与复审 | 先 `prompt -Template rereview -Name r2-rereview -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`、`dispatch -Runner <审查执行器> -Role review -Name r2-rereview -Resume`，再把 `test -Name r2` 放后台；两边都结束后 `collect -Name r2-rereview` | 启动前核对提示词里真的带上了分诊说明。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起 |
+| 返修与快照 | `round.ps1 dev -Round 2 -Items tasks\<任务号>\fix-r1-items.md`；Orca 唤醒后 `collect -Name r2-fix`（需同步 `AGENTS.md` 时先改，下一步加 `-Force`） | 返修自动续接开发会话；停下时按 `ROUND_STOPPED` 提示处理后重跑。返修后有新快照，手工拿旧提示词派复审会被 `PROMPT_STALE` 拒掉 |
+| 测试与复审 | 后台运行 `round.ps1 review -Round 2 -Ids 'F1,F3' -Extra "<分诊说明>"`（主控改过 `AGENTS.md` 等文件时加 `-Force`） | `-Extra` 写审查员从提示词里看不出来的事（哪些条目没修及理由、哪些换了修法；没有就写「无补充」）。复审范围（`{{PREV}}`）由 `prompt` 自动从上一次审查派发时的 `HEAD` 算起；审查先交回、后台命令还没结束时直接结束本轮 |
 | 合并 | `squash -MessageFile tasks\<任务号>\squash-msg.txt`，再按它打印的命令快进合并 | `squash` 自动核对门禁（条件见 `tools.md`），不满足报 `GATE_REFUSED`。有批次授权就直接合并，没有就先问用户 |
 | 记录 | 更新 `status.md` 的「当前」；有决定、例外或对照超门槛时在「决定和例外」记一行 | 各卡进度不手抄，要看用 `task.ps1 status -Task '<卡1>,<卡2>,...'`；`accept` 接受的审查与分诊文件已由脚本自动带出 |
 
+**特殊情况才用单条 `task.ps1` 子命令：** 重派审查、换人、开新审查会话、冲突恢复、没有 Orca 的 `run` 回退（按 `tools.md` 的「回退」传参），以及 `round.ps1` 停在「快照」提示开发收集未通过时手工 `snapshot -Name r<N> -Force`。
+
 **并行时的规矩：**
+- 后台 `round.ps1 review` 在跑时，收集只由它做，主控被唤醒后不手工 `collect`、`accept`；要接管，先停掉后台命令，确认它和测试的进程都退出了。
 - `test` 和审查两边都没结束前，主控不改工作树。
 - 测试失败时，审查照常跑完，把测试失败和审查意见合成一份返修清单。
 - 审查异常（没给结论、结论冲突、额度用完）时，在同一快照上用原提示词重派，沿用已有的测试记录：`dispatch -Runner <审查执行器> -Role review -Name <新名> -PromptFile <原提示词>`（保留原来的比较基线和分诊说明）；有新快照时才重新生成提示词。原提示词是 `rereview` 的，能续接就续接原审查会话（`orca.md`「审查结论冲突的恢复」第 1 条），要开新会话按 `triage.md` 的「复审要开新会话」。复审结论有效、只是建议升级深审的，由主控按 `triage.md` 决定，要补做就在同一快照上另派。
-- 后台跑 `test` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒），避免外层提前打断。
+- 后台跑 `round.ps1 review` 时，后台命令的时限要大于 `crew.json` 的 `test_timeout_seconds`（默认 `1200` 秒）加上等待上限（默认 `30` 分钟）；单跑 `test` 时要大于 `test_timeout_seconds`。
 
 **审查之后的任何改动都当新改动：**
 - 包括主控自己的一两行修复、事后补改 `AGENTS.md`：必须打新快照（主控改动用 `snapshot -Force`）、重新跑 `test`、重新用 `prompt` 生成复审提示词再发一轮复审，因为门禁要求最后一次审查在当前代码树上。
 
-没有 Orca 时，表里的 `dispatch` 加 `collect` 换成一条 `run`，按 `tools.md` 的「回退」传参。
+没有 Orca 时不能用 `round.ps1`，按 `snapshot`、`prompt`、`run`、`test` 的顺序手工跑，细节见 `tools.md` 的「回退」。
 
 ### 逐卡对照
 
@@ -126,9 +128,8 @@ start → 开发 → collect →（有新模块或新约定时同步 AGENTS.md�
   - 例：主控要求一个对话框"只有一个所有者"，开发照做时把它的父对象去掉了，是复审抓到的。
 - **守住旧测试。** `check` 能拦住删掉的测试；测试被改弱只能靠审查发现。
   - 例：一个 801×601 的用例被悄悄换成了 800×600。
-- **核对再启动。** 复审提示词里要带分诊说明，启动前确认真的带上了。
 - **环境变了，工具跟着改。**
-- **先 `collect` 再动手。** 审查交回后先跑 `collect`（它会做只读检查），再改文件；顺序反了，只读检查会把主控自己的改动当成审查员写的。几个 worker 并行时，全部收齐再动。
+- **先 `collect` 再动手。** 审查由后台的 `round.ps1 review` 收集（会做只读检查），主控等它结束后再改文件；手工派的才自己 `collect`。顺序反了，只读检查会把主控自己的改动当成审查员写的。几个 worker 并行时，全部收齐再动。
 - **主控自己的改动也走任务分支。** 导入数据、引入第三方文件、改 `AGENTS.md`，都用 `snapshot -Force` 提交到任务分支，和任务一起审查、一起合并。
   - 派发前就提交的冻结数据：
     - 不放进卡的 `allow`，开发一改，`check` 就判越界；

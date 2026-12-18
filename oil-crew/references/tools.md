@@ -29,7 +29,7 @@
 - **退出码：** 0 通过；1 检查、运行或测试没过；2 用法或环境出错（包括缺少 `crew.json`）。
 - **状态锁：** 写 `state.json` 前先独占打开同目录的 `state.json.lock`，再原子替换（`status` 不加锁）；环境变量 `OIL_CREW_LOCK_WAIT_MS` 可设等锁上限（默认 `10000` 毫秒，只用于测试）。
 - **模板：** `prompt -Template` 只用卡内的四个：开发 `dev`、返修 `fix`、审查 `review`、复审 `rereview`；其余模板见 `templates.md`。
-- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`STANDARD_REVIEW`、`STANDARD_REREVIEW`（只给 `review`、`rereview` 用：内联 `oil-code-review\references\standard.md` 的「首审」「复审」原文，找不到就报错、不写提示词）、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从 `{{PREV}}` 之后到当前快照为止各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Extra` 收的是正文，传文件路径会把路径原样写进提示词；说明写在文件里时，用 `-Extra (Get-Content -Raw -Encoding utf8 <文件>).Trim()`。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
+- **提示词的占位符：** `RULES`（来自 `crew.json` 的 `rules`）、`TASK`、`WT`、`BRANCH`、`BASE`、`HEAD`、`PREV`、`CARD`、`STANDARD_REVIEW`、`STANDARD_REREVIEW`（只给 `review`、`rereview` 用：内联 `oil-code-review\references\standard.md` 的「首审」「复审」原文，找不到就报错、不写提示词）、`RENAMED_TESTS`（`review` 从 base 起、`rereview` 从 `{{PREV}}` 之后到当前快照为止各快照记下的 `TEST_RENAMED` 行，没有时整段不出现）自动填；`N`、`IDS`、`EXTRA`、`ITEMS` 分别来自 `-Round`、`-Ids`、`-Extra`、`-Items`。`-Template rereview` 必须传非空白的 `-Extra`（没有要补充的就写「无补充」），否则报错退出码 2 且不写提示词；任何模板下，`-Extra` 整段若是已存在的文件路径（相对路径与 `-Items` 同样从当前目录解析），报错退出码 2、不写提示词并提示改用 `(Get-Content -Raw -Encoding utf8 <文件>).Trim()`；正文里提到路径或含换行、引号、通配符等照常原样写入。`-Items` 收的是文件路径，相对工具目录，要写成 `tasks\<卡>\<文件>`。给了 `-Extra` 而模板没有 `{{EXTRA}}` 时直接报错。提示词超过 30000 字会被拒绝，因为它要作为命令行参数传给 agy。
 
 | 结论或问题 | 含义 |
 |---|---|
@@ -45,6 +45,25 @@
 | `GATE_OK` | 合并门禁放行：`GATE_OK <审查名> PASS` 或 `GATE_OK <审查名> ACCEPTED <分诊文件>` |
 | `ACCEPTED` / `ACCEPT_REFUSED` | `ACCEPTED <审查名>`：已记下接受时间和分诊文件。`ACCEPT_REFUSED <原因>`：条件（见上表 `accept`）不满足，不写记录，退出码 1；审查记录缺 `started` 或无法解析时，在 `state.json` 补上再重跑 |
 | `REVIEW_VERDICT_CONFLICT` | codex 审查的 transcript 和 `worker_done` 各有结论且相互冲突；两份原文存进 `logs\<名>.transcript.md` 和 `logs\<名>.worker_done.md`，`collected_ok=false`，门禁拒收，退出码 1（恢复见 `orca.md`） |
+
+## `round.ps1`：一轮一条命令
+
+```powershell
+pwsh -NoProfile -File <oil-crew>\scripts\round.ps1 review|dev -Task <任务号> -Round <轮次> [-Root <工具目录>] [-Repo <仓库>] [-Orca <命令>] [-Runner agy|codex] [-Model <id>] [-Effort <级别>] [-Extra <分诊说明>] [-Ids <问题编号>] [-Items <问题清单文件>] [-ResumeFrom <上一张卡>] [-Force] [-WaitMinutes <分钟>] [-PollSeconds <秒>]
+```
+
+- **两个子命令：** `review` 依次执行 `snapshot r<N>` → 生成提示词并派发审查（`r1-review` 开新会话，`r<N>-rereview` 续接）→ `test r<N>` → 等审查交回并 `collect`（默认 `-Runner codex`，`-WaitMinutes` 默认 30 分钟、`-PollSeconds` 默认 15 秒）；`dev` 生成提示词并派发开发（`r1-dev` 可用 `-ResumeFrom`，`r<N>-fix` 续接且必传 `-Items`），派完即结束不等待（默认 `-Runner agy`）。
+- **参数与不变量：** `-Root`、`-Repo`、`-Orca`、`-Runner`、`-Model`、`-Effort`、`-Extra`、`-Ids`、`-Items`、`-ResumeFrom`、`-Force` 原样传给 `task.ps1` 子命令（`-Force` 只传给 `snapshot`）。`round.ps1` 不写 `state.json`，不调 Orca `check`，不做 `accept`/`squash`/合并/推送。
+- **结论行：**
+  - `ROUND_DISPATCHED <卡> <名字> dispatch=…`（已派发 / 早就派过）：只用于 `dev`，退出码 0。
+  - `ROUND_DONE <卡> r<N> test=… review=…`：两边都有结果；测试干净通过且审查收集成功时退出码 0，否则 1（`NEEDS_CHANGES` 不算失败）。
+  - `ROUND_STOPPED <卡> r<N> <步骤>：<原因>`：没走完，退出码 1 或 2，与出错的子命令一致，并说明处理完怎么接着跑。
+- **重跑与停下规则（只看 `state.json`、`task.ps1 status`、git 与任务目录，不另存阶段）：**
+  - **并发与测试：** 同卡 `round.lock` 已被占用（OS 文件句柄锁，进程被杀自动释放）或已有 `state=运行中` 的测试时，在快照和派发之前停。
+  - **快照（`review`）：** `r<N>` 已有且 HEAD 在其上、工作树干净则跳过；HEAD 或工作树变了则停；`r<N>` 未建且最后一次开发派发未收集或收集未通过时，即使传了 `-Force` 也停；没有任何开发记录时，传了 `-Force` 也停。
+  - **派发：** 当前快照上最晚派发的审查（口径同门禁，按 `started`）就是本轮固定名字则跳过；是别的名字则停；`state.json` 无记录但提示词或派发回执已存在时停，防重复派发。最晚的审查认不出属于哪个快照时也停。`dev`：当前 `HEAD` 上最晚派发的开发是别的名字则停；已有同名 Orca 记录则直接返回 `ROUND_DISPATCHED`（早就派过）。
+  - **测试（`review`）：** 直接读 `task.ps1 status` 的 `state=` 和 `clean=`：已有干净通过的记录则跳过；有失败、超时或通过却弄脏工作树的则不自动重跑并计入未通过，提示手工复测可用名；只有未完成、已过期或旧格式时换下一个 `r<N>` 开头可用名重跑；测试命令报错未留下结果则停且不收集审查。
+  - **收集（`review`）：** 状态里已有收集结果（无论成败）就不再收，避免清掉 `accept`；报告文件在但状态无收集结果则照常再收；`COLLECT_PENDING` 静默等待（收到 `escalation` 或超过 `-WaitMinutes` 立即停）；读不了 Orca 收件箱连续 3 次才停；其他错误立即停。
 
 ## 项目配置（`crew.json`）
 

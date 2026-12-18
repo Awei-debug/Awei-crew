@@ -1231,7 +1231,27 @@ try {
         $tplPath = Join-Path $templates "$Template.md"
         if (-not (Test-Path -LiteralPath $tplPath)) { throw "没有模板 $tplPath" }
         $text = Get-Content -LiteralPath $tplPath -Raw -Encoding utf8
+        if (-not [string]::IsNullOrWhiteSpace($Extra)) {
+            $candidate = $Extra.Trim()
+            $invalidChars = [IO.Path]::GetInvalidPathChars()
+            $hasBadChars = ($candidate.IndexOfAny($invalidChars) -ge 0) -or ($candidate -match '[\r\n*?<>|]')
+            if (-not $hasBadChars -and $candidate.Length -le 1024) {
+                $isExistingFile = $false
+                try {
+                    $extraPath = Resolve-Abs $candidate $origCwd
+                    $isExistingFile = Test-Path -LiteralPath $extraPath -PathType Leaf
+                } catch {
+                    $isExistingFile = $false
+                }
+                if ($isExistingFile) {
+                    throw "-Extra 收的是正文，不能直接传已存在的文件路径 $candidate`n处理：从文件读正文请用 -Extra (Get-Content -Raw -Encoding utf8 $(Quote-PsSingle $candidate)).Trim()"
+                }
+            }
+        }
         if ($Extra -and -not $text.Contains('{{EXTRA}}')) { throw "模板 $Template 没有 {{EXTRA}} 占位，-Extra 会被丢掉" }
+        if ($Template -eq 'rereview' -and [string]::IsNullOrWhiteSpace($Extra)) {
+            throw "复审模板 rereview 需要 -Extra 写明分诊说明（审查员从提示词里看不出来的事；没有要补充的就写「无补充」）"
+        }
         $snaps = @(if ($s.Contains('snapshots') -and $null -ne $s.snapshots) { $s.snapshots })
         $latestRevForPrev = (Get-ReviewEntryInfo $s).Latest
         $prevFromReview = if ($null -ne $latestRevForPrev) { Get-DictField $latestRevForPrev.Run 'head' '' } else { '' }
